@@ -439,7 +439,7 @@ class UnifiedBrain(BrainAttachments, ReportingAPI, BrainService):
 
     def _action_view(self, value, source):
         value = {**value, 'source': source}
-        schema = plan_schema(value['source'])
+        schema = plan_schema(value['source'], optional_launch_tool=True)
         schema['properties']['launches']['items']['properties']['isolateWrites'] = {'type': 'boolean'}
         choices=[p['id'] for p in value['source'].get('availablePhotos',[])]
         for kind in ('dispatches','launches'):

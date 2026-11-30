@@ -4,6 +4,9 @@ import json
 from pathlib import Path
 
 
+AGENT_TOOLS = ('codex', 'claude')
+
+
 def target_id(tool, directory, thread):
     return 'conversation:' + hashlib.sha256(json.dumps([tool, directory, thread]).encode()).hexdigest()[:32]
 
@@ -12,7 +15,7 @@ def conversation_target(s):
     if not isinstance(s, dict): return None
     tool, directory = s.get('tool'), s.get('directory') or s.get('cwd')
     thread = s.get('codexThreadID') if tool == 'codex' else s.get('claudeSessionID')
-    if (tool not in {'codex', 'claude'} or not isinstance(directory, str) or not 0 < len(directory) <= 4096
+    if (tool not in AGENT_TOOLS or not isinstance(directory, str) or not 0 < len(directory) <= 4096
             or not isinstance(thread, str) or not 0 < len(thread) <= 256): return None
     home = s.get('agentHome') or s.get('codexHome' if tool == 'codex' else 'claudeHome', '')
     return {'id': target_id(tool, directory, thread), 'tool': tool, 'directory': directory, 'agentHome': home,

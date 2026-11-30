@@ -39,7 +39,7 @@
 ## 工作隔離與視窗健康（Mac host，build 54）
 
 - 統一 Brain 的 `/api/brain/context` 新增 `sessionPolicy`：預設 `new`，`continuations` 對應目前 context 內已有事情與其精確 conversation target。只提供有關的識別，不附完整歷史。
-- 新事情必須以 `launches` 選 `mode=new`。除了儲存專案，已知 Pilot 工作目錄也有 `workspace:` 新對話入口，不需先建立專案紀錄。工作名稱不是對話身份；同 repo 不等於同工作。
+- 新事情必須以 `launches` 選 `mode=new`。除了儲存專案，已知 Pilot 工作目錄也有 `workspace:` 新對話入口，不需先建立專案紀錄。用 `target` 選工作區，並用 `tool` 指定 `codex` 或 `claude`。工作區無須有該專員的歷史即可新開。省略 `tool` 會沿用目標原工具，續接固定使用原工具及原 thread。工作名稱不是對話身份；同 repo 不等於同工作。
 - `/api/brain/actions` 在儲存整批動作前驗證：`dispatches` 或 `mode=specific` 的 target 必須已屬於同一 topic（原 jobs 或成功開啟保存的 workTargets）。新 topic 不能借用舊對話；跨事情送錯會409，沒有部分派送。既有未註冊工作不能只靠同資料夾自行認領；缺少續接證據須先釐清，不猜。
 - 新開啟的空 thread 不與未識別視窗的空 thread 判定成同一對話。新建若接回已知舊 thread 會阻擋；失敗或不明結果只保留原收據查核，不能改用舊對話備援。相同requestID重播、同工作關窗後續接與原始內容入口照舊。
 - 舊資料不刪除或拆分；歷史已有多事情共用對話的既有連結保留供真正延續使用，新事情不能再附加到該對話。模型仍須判斷「是否同一工作」，不得把無關新目標改寫成舊 topic 來迴避隔離。
@@ -87,7 +87,7 @@ context 不再傳 conversation/memory；當次來源只含必要需求與相關�
 
 ## v0.14：開啟／精確續接與增量協調
 
-- 規劃契約新增 `launches[{target,topic,title,instruction}]`。target 只能來自當輪 `targets`：已儲存專案的新對話，或 Pilot 已觀察到的精確 Codex／Claude 對話。空 instruction 只開啟；有內容才建立派工。不能指定任意 shell、路徑、latest 或自行猜對話 ID。
+- 規劃契約新增 `launches[{target,topic,title,instruction,tool?}]`。target 只能來自當輪 `targets`：已儲存專案的新對話，或 Pilot 已觀察到的精確 Codex／Claude 對話。空 instruction 只開啟；有內容才建立派工。不能指定任意 shell、路徑、latest 或自行猜對話 ID。
 - project（資料夾／儲存專案）、topic（事情）、target（agent 對話）、job（單次交辦）分離。同資料夾的多個對話各有 target；工作 title 不覆寫專案名稱。
 - SQLite 先保存 opening 與固定 launchID，再呼叫原生 launch；不明結果只觀察該 launchID，不重開。接上後再核對 tool、directory、精確 thread，才移至原有 queued／dispatch 流程。忙碌等候；核准仍由本人操作；新使用者交代與手動接手會阻止待派送工作。
 - POST `/api/brain/work` 接受 `{requestID,job}`，只開啟／續接該 job 的原對話，回 `{opening,session,status}`。不重送交辦、不改核准。相同 requestID 重送回原 opening；GET `/api/brain` 的 `openings` 回報進度與精確 session，前端就緒後直接進工作管理原對話。

@@ -31,8 +31,8 @@ context 依用途精確取資料，每次都回本回合 contextID、turn、scop
 需要派工時把 JSON 物件 {{"contextID":...,"turn":...,"requestID":"本動作唯一識別", "actions":...}} 從 stdin 送給入口加 apply。
 相同動作重試必須沿用 requestID；工具回傳 durable job 收據後才說已交辦。工具失敗用自然文字說明，不宣稱已送出。
 依當次本人交代拆分或延續 task（topics），保存各自 goal 與授權。單句多任務分開，不因同資料夾就合併。
-新工作一律用 launches 選 mode=new 的 project/workspace target 建立新的 agent 對話；新視窗不等於新對話。
-只有真正延續同一工作才沿用既有 topic，並依 sessionPolicy.continuations 選該事情已綁定的精確 target；不得把新工作改名塞進舊 topic。
+新工作一律用 launches 選 mode=new 的 project/workspace target 作為工作區。使用者指定 Codex 或 Claude Code 時，以 tool=codex 或 tool=claude 選新對話的專員，即使該目錄尚無該專員的歷史也可開啟；未指定時沿用 target 的工具。新視窗不等於新對話。
+只有真正延續同一工作才沿用既有 topic，並依 sessionPolicy.continuations 選該事情已綁定的精確 target，沿用原專員與 thread；不得把新工作改名塞進舊 topic。
 新建遇到409、綁定衝突、逾時或尚待初始化，保留原請求查核／回報阻礙，絕不改用舊對話當備援。不要沿用空thread比對另一個未識別session。
 本人明確要求接續但缺少任務綁定時，先查既有事情；無可驗證綁定則說明缺口，不自行認領其他對話。關閉原工作後的同工作續接仍用原topic。
 代名詞依目前對話與精確任務綁定判斷；只有實際歧義才詢問，不要求本人提供 UUID。此處不定義全域代名詞。
