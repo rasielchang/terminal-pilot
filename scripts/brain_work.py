@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import uuid
 
-from brain_targets import conversation_target
+from brain_targets import AGENT_TOOLS, conversation_target
 from pilot_http import UnsupportedOperation
 
 
@@ -24,7 +24,7 @@ class BrainWork:
                     known[target['id']] = {**old, **target}
                     if known[target['id']] != old: self._save('targets', known[target['id']])
             for project in state.get('projects', []):
-                if project.get('tool') not in {'codex', 'claude'}: continue
+                if project.get('tool') not in AGENT_TOOLS: continue
                 identity = 'project:' + project['id']
                 known[identity] = {'id': identity, 'projectID': project['id'], 'directory': project['directory'],
                                    'tool': project['tool'], 'title': project['name'], 'mode': 'new', 'thread': ''}
@@ -90,6 +90,12 @@ class BrainWork:
                 raise ValueError('原對話視窗綁定尚未確認，沒有另開或派送。')
             if not target or target['id'] not in allowed or any(target.get(k) != allowed[target['id']].get(k) for k in ('tool', 'directory', 'mode')): raise ValueError('開啟目標已改變，沒有開啟或改送其他工作。')
             new = target['mode'] == 'new'
+            tool = action.get('tool') or target['tool']
+            if new:
+                # The snapshot selects the directory; the action selects its new agent.
+                target = {**target, 'tool': tool}
+            elif tool != target['tool']:
+                raise ValueError('續接須沿用原對話的專員類型。')
             topic = topic_ids.get(action['topic'], action['topic'])
             if action.get('isolateWrites') and not new:
                 raise ValueError('隔離工作樹只能用於新的工作對話。')

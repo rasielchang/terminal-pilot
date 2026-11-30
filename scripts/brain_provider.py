@@ -1,5 +1,6 @@
 """Structured dispatch contract used by the dedicated Brain Codex thread."""
 import copy
+from brain_targets import AGENT_TOOLS
 
 SCHEMA = {
     "type": "object", "additionalProperties": False,
@@ -12,8 +13,10 @@ SCHEMA = {
             "required": ["session", "instruction", "topic"]}},
         "launches": {"type": "array", "maxItems": 4, "items": {
             "type": "object", "additionalProperties": False,
-            "properties": {k: {"type": "string"} for k in ("target", "topic", "title", "instruction")},
-            "required": ["target", "topic", "title", "instruction"]}},
+            "properties": {**{k: {"type": "string"} for k in ("target", "topic", "title", "instruction")},
+                           "tool": {"type": ["string", "null"], "enum": [*AGENT_TOOLS, None],
+                                    "description": "Agent for a new conversation, or null to use the target's agent."}},
+            "required": ["target", "topic", "title", "instruction", "tool"]}},
         "topics": {"type": "array", "maxItems": 8, "items": {
             "type": "object", "additionalProperties": False,
             "properties": {"id": {"type": "string"}, "title": {"type": "string"}, "goal": {"type": "string"},
@@ -32,6 +35,7 @@ release 只能取自 releasableJobs；空清單時必須為 []。工作正常完
 不要重新派送 jobs 已有的工作。未完成的委派先等待。工作執行中可排隊，不能中斷。
 新工作預設用 launches 精確選 targets 中 mode=new 建立新對話，即使同專案已有開啟的 agent 也不共用歷史。只有真正延續同一事情才用原topic與精確原對話。
 新建失敗不能改用其他舊對話備援，不因同資料夾、相近標題或最近使用就認定是延續工作；有阻礙保留原請求查核並回報。
+新對話用 target 選已知工作區，並用 tool 指定 codex 或 claude，這個工作區即使沒有該工具的對話紀錄也可新開。tool 為 null 時沿用目標原工具。指定原對話時沿用原工具與 thread。
 launches 的 title 是工作名稱，不更改專案名稱；instruction 為待辦，可空白表示只開啟。topic 要指向目前事情或本輪 new: 事情。
 只在使用者要求執行／開啟時啟動；結果回合僅能延續原事情的既有目標。不能用新對話取代指定原對話。
 同資料夾不同 target 是不同工作，依事情與指令選擇；不按最近日期猜。無可驗證目標才問人類可辨識的專案／工作名稱。
@@ -81,7 +85,8 @@ def validate_plan(value):
     if not isinstance(launches, list) or len(launches) + len(actions) > 4:
         raise ValueError('Brain 開啟與派工數量不正確。')
     for action in launches:
-        if (not isinstance(action, dict) or set(action)-{'photos', 'isolateWrites'} != {'target', 'topic', 'title', 'instruction'}
+        if (not isinstance(action, dict) or set(action)-{'photos', 'isolateWrites', 'tool'} != {'target', 'topic', 'title', 'instruction'}
+                or action.get('tool') not in (None, *AGENT_TOOLS)
                 or type(action.get('isolateWrites', False)) is not bool
                 or any(not isinstance(action[k], str) or not 0 < len(action[k].strip()) <= limit
                        for k, limit in (('target', 200), ('topic', 80), ('title', 120)))
@@ -108,7 +113,7 @@ def validate_plan(value):
     return value
 
 
-def plan_schema(source):
+def plan_schema(source, *, optional_launch_tool=False):
     """Constrain operations to this turn's capabilities, not remembered IDs."""
     schema = copy.deepcopy(SCHEMA)
     release = schema['properties']['release']
@@ -125,6 +130,8 @@ def plan_schema(source):
         dispatch['maxItems'] = min(4, source['dispatchBudget'])
     else: dispatch['maxItems'] = 0
     launch = schema['properties']['launches']
+    if optional_launch_tool:
+        launch['items']['required'].remove('tool')
     targets = [t['id'] for t in source.get('targets', []) if t['id'] not in source.get('busyTargets', [])]
     if targets and source.get('dispatchBudget', 0) > 0:
         launch['items']['properties']['target']['enum'] = targets

@@ -36,6 +36,62 @@ class TaskIsolationTests(unittest.TestCase):
             job=next(j for j in self.f.jobs() if j['id']==receipt['jobs'][0])
             self.assertTrue(job['thread'].startswith('new-thread-'))
             self.assertIn(job['target']['id'],self.f.brain._topic(job['topic'])['workTargets'])
+    def test_known_workspace_can_launch_the_other_agent_with_no_local_history(self):
+        for original, selected in [('codex', 'claude'), ('claude', 'codex')]:
+            with self.subTest(original=original, selected=selected):
+                old = next(s for s in self.f.h.sessions if s['tool'] == original)
+                directory = old['directory']
+                plan = self.new_plan(original)
+                action = plan['launches'][0]
+                self.assertEqual(
+                    {t['tool'] for t in self.f.targets if t['directory'] == directory}, {original})
+                context = self.f.brain.action_context({
+                    'thread': 'brain-thread', 'project': action['target'], 'view': 'dispatch'})
+                fields = context['actionSchema']['properties']['launches']['items']['properties']
+                self.assertIn(action['target'], fields['target']['enum'])
+                self.assertIn(selected, fields['tool']['enum'])
+                action['tool'] = selected
+                receipt = self.f.action(plan, request='select-' + selected, context=context)
+                self.assertEqual(self.f.action(plan, request='select-' + selected, context=context), receipt)
+                opening_id, = receipt['openings']
+                self.f.brain.close()
+                self.f.make()
+                self.f.brain.tick()
+                self.f.brain.tick()
+                launch = self.f.opened[-1]
+                self.assertEqual((launch['launchID'], launch['directory'], launch['tool'], launch['mode'], launch['sessionID']),
+                                 (opening_id, directory, selected, 'new', ''))
+                job = next(j for j in self.f.jobs() if j['id'] == receipt['jobs'][0])
+                self.assertEqual(job['topic'], receipt['topics']['new:feature'])
+                self.assertEqual((job['session'], job['target']['tool'], job['thread']),
+                                 (opening_id, selected, 'new-thread-' + opening_id))
+                self.assertEqual(self.f.brain._topic(job['topic'])['workTargets'], [job['target']['id']])
+                self.assertEqual(self.f.h.sent[-1]['session'], opening_id)
+                self.assertNotIn(old['id'], [send['session'] for send in self.f.h.sent])
+        self.assertEqual(len(self.f.opened), 2)
+
+    def test_exact_resume_cannot_switch_agent(self):
+        old = self.f.h.sessions.pop(0)
+        plan = self.f.plan(('one',))
+        plan['dispatches'] = []
+        action = {'target': self.f.targets[0]['id'], 'topic': 'fixture:one',
+                  'title': '原工作', 'instruction': '接續原工作'}
+        plan['launches'] = [{**action, 'tool': 'claude'}]
+        with self.assertRaisesRegex(ValueError, '沿用原對話的專員類型'):
+            self.f.action(plan)
+        self.assertFalse(self.f.jobs())
+        self.assertFalse(self.f.opened)
+        plan['launches'] = [action]
+        receipt = self.f.action(plan)
+        self.f.brain.tick()
+        self.f.brain.tick()
+        launch, = self.f.opened
+        self.assertEqual((launch['mode'], launch['tool'], launch['sessionID']),
+                         ('specific', 'codex', old['codexThreadID']))
+        job, = self.f.jobs()
+        self.assertEqual((job['id'], job['thread'], job['target']['id']),
+                         (receipt['jobs'][0], old['codexThreadID'], self.f.targets[0]['id']))
+
     def test_new_launch_ignores_empty_thread_and_unrelated_conflicts(self):
         state=self.f.h.state
         self.f.brain.get_state=lambda:{**state(),'bindingConflicts':[{'tool':'codex','thread':''},{'tool':'codex','thread':'thread1'}]}
