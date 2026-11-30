@@ -3,7 +3,7 @@ import copy
 import threading
 import unittest
 import test_brain_observer as fixture
-from continuation_actions import ContinuationActions, complete_asana
+from continuation_actions import ContinuationActions
 
 
 class ContinuationTests(unittest.TestCase):
@@ -204,9 +204,7 @@ class ContinuationTests(unittest.TestCase):
         self.assertEqual(calls, [1]); self.assertFalse(self.closed)
 
     def test_stop_during_external_io_does_not_wait_for_write_lock(self):
-        scope = [{'kind': 'verify_delivery'}, {'kind': 'asana_complete_existing',
-                  'task': '1', 'project': '2', 'section': '3', 'month': '2026/11'}, {'kind': 'close_work'}]
-        g = self.authorize(dict(self.data, actions=scope)); self.b.continuations.stage()
+        g = self.authorize(); self.b.continuations.stage()
         started, finish = threading.Event(), threading.Event(); writes = []
         def io(grant, action, check):
             started.set(); finish.wait(2)
@@ -225,22 +223,41 @@ class ContinuationTests(unittest.TestCase):
             'contextID': context['contextID'], 'actions': {'topics': [], 'dispatches': [], 'launches': [], 'release': [], 'close': ['one']}})
 
 
-class AsanaCloseoutTests(unittest.TestCase):
-    def test_scoped_existing_month_readback_and_no_rewrite(self):
-        task = {'gid': '1', 'name': 'Synthetic only', 'notes': 'preserve', 'completed': False, 'parent': None,
-                'memberships': [{'project': {'gid': '2'}, 'section': {'gid': '9'}}]}
-        calls = []
-        def api(method, path, data=None):
-            calls.append((method, path, data))
-            if method == 'GET' and path.startswith('/sections/'): return {'gid': '3', 'name': '2026/11 完成', 'project': {'gid': '2'}}
-            if method == 'POST': task['memberships'][0]['section']['gid'] = '3'; return {}
-            if method == 'PUT': task['completed'] = True; return {}
-            return copy.deepcopy(task)
-        scope = {'kind': 'asana_complete_existing', 'task': '1', 'project': '2', 'section': '3', 'month': '2026/11'}
-        receipt = complete_asana(scope, api, lambda: None)
-        self.assertTrue(receipt['verified']); self.assertEqual(receipt['after']['notes'], 'preserve')
-        complete_asana(scope, api, lambda: None)
-        self.assertEqual(len([c for c in calls if c[0] != 'GET']), 2)
+    def test_archival_action_rejected_for_new_proposals(self):
+        old_scope = [{'kind': 'verify_delivery'}, {'kind': 'asana_complete_existing',
+                     'task': '1', 'project': '2', 'section': '3', 'month': '2026/11'}]
+        with self.assertRaisesRegex(ValueError, 'Brain'):
+            self.b.continuations.propose(dict(self.data, actions=old_scope))
+
+    def test_legacy_pending_and_completed_actions_preserve_receipts(self):
+        base = self.authorize()
+        legacy = {'id': base['id'] + ':old-asana', 'scope': {'kind': 'asana_complete_existing',
+                  'task': '1', 'project': '2', 'section': '3', 'month': '2026/11'},
+                  'state': 'attempting', 'progress': {'move': {'state': 'attempting'}}}
+        with self.b.db:
+            grant = self.b.continuations.get(base['id'])
+            grant['actions'].insert(1, legacy)
+            grant['proposal']['actions'].insert(1, legacy['scope'])
+            grant['authorization']['scope'] = copy.deepcopy(grant['proposal']['actions'])
+            self.b._save('continuations', grant)
+            historical = copy.deepcopy(grant)
+            historical['id'] += ':history'
+            historical['state'] = 'completed'
+            historical['actions'][1].update(state='done', receipt={'verified': True, 'task': '1'})
+            self.b._save('continuations', historical)
+        self.b.close(); self.f.make(); self.b = self.f.brain; self.wire()
+        self.b.continuations.stage()
+        result = self.b.continuations.run(self.active(base))
+        self.assertEqual(result['state'], 'completed')
+        self.assertEqual(result['archive']['state'], 'pending')
+        self.assertEqual(result['archive']['mapping']['task'], '1')
+        self.assertEqual(result['actions'][1], legacy)
+        self.assertEqual(len(self.closed), 1)
+        self.b.continuations.stage()
+        pending = self.b.continuations.pending_archives('brain-thread')
+        self.assertEqual([row['continuation'] for row in pending], [base['id']])
+        self.assertEqual(self.b.continuations.status(historical['id'])['archive']['receipt'],
+                         historical['actions'][1]['receipt'])
 
 
 if __name__ == '__main__': unittest.main()

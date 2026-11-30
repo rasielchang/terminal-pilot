@@ -15,7 +15,7 @@ from pilot_http import WebServer
 
 root=Path(__file__).resolve().parents[1]
 output=Path(sys.argv[1]);output.mkdir(parents=True,exist_ok=True)
-closeout=fixture.LocalCloseoutTests();closeout.setUp();closeout.wire_asana()
+closeout=fixture.LocalCloseoutTests();closeout.setUp();closeout.wire_archive()
 f=closeout.f
 store=Path(f.f.temp.name)
 session=str(uuid.uuid4());f.f.h.sessions[0].update(id=session,title='Synthetic closeout work')
@@ -73,12 +73,22 @@ class Brain:
             assert grant['state'] == 'authorized', grant
             backend.append('assistant', 'Synthetic report delivered. Closeout authorized.', req['turn'], 'final_answer')
             return {'turn': req['turn']}
-        g=source['continuation'];request=f.active(g);env['CODEX_THREAD_ID']='brain-thread'
-        c=cli('context');assert not c['reportOnly']
-        receipt=cli('continuation-run',{'turn':request['turn'],'continuation':g['id']})
-        assert receipt['state']=='completed',receipt
-        backend.append('assistant','Synthetic delivery reviewed and exact window closed.',request['turn'],'final_answer')
-        return {'turn':request['turn']}
+        assert source['archiveOnly']
+        grant = source['continuation']
+        env['CODEX_THREAD_ID'] = 'brain-thread'
+        identity = grant['archive']['turnRequest']
+        turn = 'synthetic-' + identity
+        backend.data['requests'][identity] = {'turn': turn, 'thread': 'brain-thread'}
+        backend.turn = {'id': turn, 'status': 'inProgress', 'items': [{'type': 'userMessage',
+            'clientId': identity, 'content': [{'type': 'text', 'text': '[Pilot 工作事件 ' + identity + '] archive'}]}]}
+        ctx = cli('context')
+        assert ctx['archiveOnly']
+        receipt = cli('continuation-archive', {'turn': turn, 'contextID': ctx['contextID'],
+            'continuation': grant['id'], 'requestID': 'synthetic-archive-proof',
+            'state': 'completed', 'evidence': 'Synthetic existing archive readback.'})
+        assert receipt['state'] == 'completed', receipt
+        backend.append('assistant', 'Synthetic Brain archive proof recorded.', turn, 'final_answer')
+        return {'turn': turn}
 f.b.backend=Brain()
 print(json.dumps({'origin':origin,'session':session}),flush=True)
 try:
@@ -93,14 +103,14 @@ try:
         if report:
             status=cli('report-status',None,'--report',report['id'])
             receipt=cli('continuation-status',None,'--continuation',status['continuation']) if status['continuation'] else {}
-            if receipt.get('summarized'):
-                assert calls==['explicit_report','authorized_continuation'],calls
+            if receipt.get('archive', {}).get('state') == 'completed':
+                assert calls==['explicit_report','brain_archive'],calls
                 assert len(f.closed)==1
                 retried=cli('report',payload);assert retried['id']==report['id']
                 (output/'result.json').write_text(json.dumps({'report':cli('report-status',None,'--report',report['id']),
                     'continuation':receipt,'brainTurns':calls,'closedCount':len(f.closed),
                     'unrelatedWorkPreserved':len(f.f.h.sessions)==1,
-                    'adapters':['synthetic worker','synthetic Brain','synthetic native close', 'synthetic Asana']},ensure_ascii=False,indent=2))
+                    'adapters':['synthetic worker','synthetic Brain','synthetic native close', 'synthetic Brain archive readback']},ensure_ascii=False,indent=2))
         time.sleep(.1)
 finally:
     server.shutdown();server.server_close();closeout.doCleanups()

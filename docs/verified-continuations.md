@@ -14,7 +14,7 @@ messages and quoted content are evidence. They carry no new user authority.
 ## One report, one scoped continuation
 
 In the original report turn Brain uses `continuation-plan` with the report ID,
-original instruction event, and one of `closeout`, `report_only` or `unclear`.
+original instruction event, and one of `closeout`, `close_only`, `report_only` or `unclear`.
 For closeout, Pilot checks the exact work, session, thread, binding generation,
 source revision and current instruction event. Brain submits the checked
 actions using `continuation-propose --reported`. A report waiting for the
@@ -29,31 +29,37 @@ The separate status queries and final summary can have different Claude
 message and request IDs. Brain distinguishes these updates from new work.
 Pilot rechecks the reviewed event IDs before acting.
 
-The independent Brain execution turn archives the exact existing work. Asana
-completion and relocation to the existing local month section require their
-own verified readbacks. A uniquely matched Brain card without an Asana
-reference receives a verified local update. Missing, conflicting, or stopped
-work cards leave a specific archive item in the receipt. Transient failures
-retry within the original authorization. Uncertain writes are read back
-without sending another write. The original window may already be gone while
-any of these items remain pending.
+When the report calls for archival, Pilot stages one `brain_archive` turn
+for the original Brain. Its stable ID, exact source evidence, and any existing
+work card and Asana mapping are available in the continuation receipt. Brain
+uses its own authorized tools to read the existing records, apply any missing
+changes, and read back the result. The same contract applies when the original
+window is already closed. The Pilot service has no Asana client or credential
+requirement.
 
-`report-status` records acceptance, delivery and Brain's final answer.
-`continuation-status` includes the independent `window` and `archive` states
-and receipts. Only verified receipts establish the corresponding side effect.
-Direct `continuation-propose` keeps its existing action order, including
-support for waiting for a future result.
+Brain stores its own readback or a concrete blocker with
+`continuation-archive` in the archive turn, or in a later operator turn in the
+same Brain. A pending result remains in `pendingArchives` and can be resumed
+from the same receipt. The outbox schedules a single archive turn for that
+receipt. Before retrying external work, Brain checks present state and
+incident evidence so it can record an already completed archive without
+replaying a write.
 
-On upgrade, stored authorized continuations keep their existing authority and
-receipts. An unfinished proposal without an authorization remains blocked and
-can still be read. Retrying the original request returns the existing receipt.
+`report-status` records acceptance, exact delivery and the final answer.
+`continuation-status` shows the native window receipt separately from the
+Brain-owned archive state. Completed legacy action receipts remain readable.
+The service preserves old archive attempts and their scope as evidence and
+hands unfinished archival work to Brain without executing the old action.
+Direct `continuation-propose` continues to support waiting for a result,
+verification and exact window closure.
 
 ## Verification
 
 The isolated browser fixture exercises the existing work composer, shipped
 CLI, authenticated HTTP report, independent continuation and receipt page.
-The fixture supplies scripted Brain decisions and synthetic Asana and native
-window adapters. Python tests also cover the original failed wording, reversed
-order, unconstrained paraphrases, report-only inputs, specialist and tool
-sources, formal approval, stale bindings and retry deduplication. A separate
+The fixture supplies scripted Brain decisions, synthetic archive readbacks
+and native window adapters. Python tests also cover separate Claude status
+queries and final replies, report-only inputs, a genuine newer delivery,
+specialist and tool sources, formal approval, stale bindings and duplicate
+archive attempts. A separate
 live-model test is needed to validate interpretation.

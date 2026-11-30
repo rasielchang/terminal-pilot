@@ -45,6 +45,9 @@ class ContinuationHTTPTests(unittest.TestCase):
         capabilities = cli('continuation-capabilities')
         self.assertFalse(capabilities['transcriptRoleProvesHuman'])
         self.assertFalse(capabilities['additionalConfirmationRequired'])
+        self.assertEqual(capabilities['archiveOwner'], 'brain')
+        self.assertEqual(capabilities['actions'], ['verify_delivery', 'close_work'])
+        self.assertNotIn('asanaCredentialLoaded', capabilities)
         self.assertNotIn('reportedCloseoutRequiresNativeConfirmation', capabilities)
         payload = {k: v for k, v in f.data.items() if k not in {'session', 'thread'}}
         first = cli('continuation-propose', payload)
@@ -68,7 +71,7 @@ class ContinuationHTTPTests(unittest.TestCase):
 
     def test_explicit_report_to_readback_through_shipped_cli_and_http(self):
         case = closeout_fixture.LocalCloseoutTests()
-        case.setUp(); self.addCleanup(case.doCleanups); case.wire_asana()
+        case.setUp(); self.addCleanup(case.doCleanups); case.wire_archive()
         f = case.f
         cli, env, origin, token = self.tool_server(f)
         f.f.append('user', '回報給 Brain 並結案')
@@ -88,7 +91,6 @@ class ContinuationHTTPTests(unittest.TestCase):
         g = cli('continuation-propose', req, '--reported')
         self.assertEqual(g['state'], 'authorized')
         self.assertFalse(f.closed)
-        self.assertTrue(all(m == 'GET' for m, _, _ in case.calls))
         case.delivered(report)
         retired = Request(origin+'/api/brain/continuation-confirm', data=json.dumps({'continuation':g['id']}).encode(),
             headers={'Content-Type':'application/json', 'Authorization':'Bearer '+token})
@@ -98,16 +100,22 @@ class ContinuationHTTPTests(unittest.TestCase):
         with build_opener(ProxyHandler({})).open(origin+'/continuation.html') as page:
             self.assertNotIn(b'id="confirm"', page.read())
         case.advance()
-        active = f.active(g)
-        execution = cli('continuation-run', {'turn': active['turn'], 'continuation': g['id']})
-        self.assertEqual(execution['state'], 'completed', execution)
-        self.assertEqual([m for m, _, _ in case.calls if m != 'GET'], ['POST', 'PUT'])
-        self.assertTrue(execution['actions'][-1]['receipt']['closureProof']['absent'])
+        idle = cli('continuation-status', None, '--continuation', g['id'])
+        self.assertEqual(idle['window']['state'], 'done')
+        self.assertEqual(idle['archive']['state'], 'pending')
         self.assertEqual(len(f.closed), 1)
+        ctx = case.open_archive_turn(g)
+        via_cli = cli('context')
+        self.assertTrue(via_cli['archiveOnly'])
+        archived = cli('continuation-archive', {'contextID': via_cli['contextID'], 'turn': ctx['turn'],
+            'continuation': g['id'], 'requestID': 'archive-proof', 'state': 'completed',
+            'evidence': 'Synthetic exact Asana 11 and Brain card readback.'})
+        self.assertEqual(archived['state'], 'completed')
         status = cli('report-status', None, '--report', report['id'])
         self.assertTrue(status['delivered']); self.assertTrue(status['summarized'])
         self.assertEqual(status['continuation'], g['id'])
-        self.assertEqual(cli('continuation-status', None, '--continuation', g['id'])['state'], 'completed')
+        self.assertEqual(status['closeout']['archive'], archived)
+        self.assertEqual(cli('continuation-status', None, '--continuation', g['id'])['archive'], archived)
 
 
 if __name__ == '__main__': unittest.main()

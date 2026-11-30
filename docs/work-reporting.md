@@ -234,7 +234,9 @@ The hook itself neither classifies the user's wording nor sends a report.
    When the original Brain authorizes closeout, query the linked receipt with
    `continuation-status --continuation ID`. Report its current state and end
    the worker turn so Pilot can observe the original window idle. The window
-   and archive each have their own readback.
+   and archive each have their own readback. Brain handles any existing Asana
+   or Brain card update in its separate archive turn and records the result or
+   pending reason on the same receipt.
 
 Formal paired repair can supply `--session UUID --worker-thread THREAD` to reuse
 an already recorded human request and result. This is an audited recovery by the

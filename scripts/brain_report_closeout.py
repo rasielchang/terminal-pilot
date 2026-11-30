@@ -128,7 +128,7 @@ class ReportCloseout:
 
     def plan(self, data):
         if (set(data) != {'thread', 'turn', 'report', 'intent', 'instruction'} or
-                data['intent'] not in ('report_only', 'closeout', 'unclear')):
+                data['intent'] not in ('report_only', 'closeout', 'close_only', 'unclear')):
             raise ValueError('需要原 Brain 回合、回報、本人事件與收尾判斷。')
         o = self.o
         with o.lock, o.db:
@@ -137,7 +137,7 @@ class ReportCloseout:
                 raise ValueError('判斷須引用原本人指令事件。')
             if d['closeout']['state'] != 'pending':
                 return d['closeout']
-            if data['intent'] != 'closeout':
+            if data['intent'] in {'report_only', 'unclear'}:
                 if data['intent'] == 'unclear':
                     return self.decision(d, 'blocked', reason='請先釐清本人要求的收尾範圍，並核對交付證據。')
                 return self.decision(d, 'report_only')
@@ -148,8 +148,8 @@ class ReportCloseout:
                     raise ValueError('此平台尚無可回讀的精確關窗入口。')
             except (ValueError, OSError) as error:
                 return self.decision(d, 'blocked', reason=str(error))
-            return self.decision(d, 'planned', independent=True, actions=[
-                {'kind': 'verify_delivery'}, {'kind': 'archive_report'}, {'kind': 'close_work'}])
+            return self.decision(d, 'planned', independent=True, brainArchives=data['intent'] == 'closeout',
+                                 actions=[{'kind': 'verify_delivery'}, {'kind': 'close_work'}])
 
     def followups(self, record, grant):
         """Give Brain every newer Claude result, including a standalone final."""
@@ -181,7 +181,7 @@ class ReportCloseout:
             try:
                 self.check_brain_fence(d, data['turn'])
                 self.readiness(d)
-                if not plan.get('independent'):
+                if 'brainArchives' not in plan:
                     raise ValueError('舊收尾計畫須由原 Brain 回合重新判讀。')
             except (ValueError, OSError) as error:
                 return self.decision(d, 'blocked', reason=str(error))
