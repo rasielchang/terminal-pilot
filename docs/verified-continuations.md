@@ -16,34 +16,33 @@ messages and quoted content are evidence. They carry no new user authority.
 In the original report turn Brain uses `continuation-plan` with the report ID,
 original instruction event, and one of `closeout`, `report_only` or `unclear`.
 For closeout, Pilot checks the exact work, session, thread, binding generation,
-source revision and current instruction event. It resolves the unique existing
-Asana task from the bound work card and checks its existing project and local
-month section. It also checks that the original window contains only that
-work. Missing or ambiguous context produces a specific pending item.
+source revision and current instruction event. Brain submits the checked
+actions using `continuation-propose --reported`. A report waiting for the
+original Brain or an unsubmitted plan stays in the report ledger.
 
-Brain submits the checked actions using `continuation-propose --reported`.
-Pilot records the continuation directly under the existing work's limited
-authorization. The report must finish before the independent execution
-turn begins. Direct `continuation-propose` continues to support scoped
-instructions, including a wait for a future result. Existing login, pairing
-and platform approval requirements govern both paths.
+After the original Brain has authorized closeout and receipt of the original
+report is verified, Pilot can close the exact idle worker window and read back
+absence for its binding generation. Pilot also checks active work, new owner
+input, formal approval, and other tabs in the window. If Claude produces
+further results or commentary, Brain reviews those exact saved events first.
+The separate status queries and final summary can have different Claude
+message and request IDs. Brain distinguishes these updates from new work.
+Pilot rechecks the reviewed event IDs before acting.
 
-The action contract is ordered:
+The independent Brain execution turn archives the exact existing work. Asana
+completion and relocation to the existing local month section require their
+own verified readbacks. A uniquely matched Brain card without an Asana
+reference receives a verified local update. Missing, conflicting, or stopped
+work cards leave a specific archive item in the receipt. Transient failures
+retry within the original authorization. Uncertain writes are read back
+without sending another write. The original window may already be gone while
+any of these items remain pending.
 
-- `verify_delivery` checks the exact source events.
-- `asana_complete_existing` completes and moves the exact existing ordinary
-  task in its verified project and `YYYY/MM 完成` section, using the existing
-  Asana credential. Pilot verifies both changes by readback.
-- `close_work` closes the exact idle original window and reads back absence
-  for its binding generation.
-
-A later worker input or Brain decision, expiry, changed source or binding,
-active work, formal approvals and ambiguous windows can all stop execution.
-Asana write intent and readback are journaled per step. Retries read the
-effects of uncertain writes before advancing and never resend those writes.
-The receipt reports completion only after every action has verified readback.
-`report-status` separately records delivery to Brain and the final answer.
-`continuation-status` links to the action receipts and any pending reason.
+`report-status` records acceptance, delivery and Brain's final answer.
+`continuation-status` includes the independent `window` and `archive` states
+and receipts. Only verified receipts establish the corresponding side effect.
+Direct `continuation-propose` keeps its existing action order, including
+support for waiting for a future result.
 
 On upgrade, stored authorized continuations keep their existing authority and
 receipts. An unfinished proposal without an authorization remains blocked and

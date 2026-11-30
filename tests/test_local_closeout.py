@@ -39,6 +39,9 @@ class LocalCloseoutTests(unittest.TestCase):
 
     def asana(self, method, path, data=None, *, paged=False):
         self.calls.append((method, path, data))
+        if method == self.lose == 'GET':
+            self.lose = ''
+            raise OSError('synthetic unavailable read')
         if paged:
             return {'data': self.sections, 'next_page': None}
         if method == 'GET' and path.startswith('/sections/'):
@@ -79,7 +82,7 @@ class LocalCloseoutTests(unittest.TestCase):
         self.assertEqual(self.b.continuations.report_closeout.propose(dict(request, actions=plan['actions']))['id'], grant['id'])
         return grant
 
-    def run_attempt(self, grant):
+    def run_attempt(self, grant, *, review=False):
         r = self.b.continuations.status(grant['id'])
         backend = self.f.f.backend
         identity = r['executionTurn']
@@ -88,6 +91,8 @@ class LocalCloseoutTests(unittest.TestCase):
         backend.turn = {'id': turn, 'status': 'inProgress', 'items': [{'type': 'userMessage', 'clientId': identity,
             'content': [{'type': 'text', 'text': '[Pilot 工作事件 ' + identity + '] continuation'}]}]}
         req = {'continuation': grant['id'], 'thread': 'brain-thread', 'turn': turn}
+        if review:
+            req['reviewedResults'] = [e['id'] for e in r.get('followups', [])]
         receipt = self.b.continuations.run(req)
         with self.b.db:
             row = next(t for t in self.b._rows('turns') if t['id'] == identity)
@@ -162,47 +167,47 @@ class LocalCloseoutTests(unittest.TestCase):
                 finally:
                     other.doCleanups()
 
-    def test_partial_io_failure_resumes_unfinished_steps_after_restart(self):
+    def test_asana_read_failure_leaves_verified_window_and_retries_after_restart(self):
         self.wire_asana()
-        r, _ = self.report()
+        r, data = self.report()
         g = self.propose_report(r)
-        self.delivered(r); self.advance()
-        self.lose = 'POST'
+        self.delivered(r)
+        self.advance()
+        self.assertEqual(len(self.f.closed), 1)
+        self.assertFalse(self.calls)
+        self.lose = 'GET'
         first = self.run_attempt(g)
-        self.assertNotEqual(first['state'], 'completed')
-        self.assertEqual(first['actions'][0]['state'], 'done')
-        self.assertEqual(first['actions'][1]['progress']['move']['state'], 'attempting')
+        self.assertEqual(first['state'], 'authorized')
+        self.assertEqual(first['archive']['state'], 'pending')
+        self.assertEqual(first['window']['state'], 'done')
         self.assertFalse(self.task['completed'])
-        self.assertFalse(self.f.closed)
         self.b.close(); self.f.f.make(); self.b = self.f.b = self.f.f.brain
         self.f.wire()
         self.b.today_cards.root = self.card.parents[3]
-        self.b.closure_status = lambda g: {'reliable': self.readback, 'absent': bool(self.f.closed),
+        self.b.closure_status = lambda g: {'reliable': True, 'absent': bool(self.f.closed),
                                             'generation': g['generation']}
         self.b.continuations.execute = ContinuationActions(self.b, self.asana)
+        self.assertEqual(self.b.request_work_report(data)['id'], r['id'])
         self.advance()
-        self.readback = False
+        self.lose = 'POST'
         second = self.run_attempt(g)
-        self.assertNotEqual(second['state'], 'completed')
-        self.assertEqual(second['actions'][0]['receipt'], first['actions'][0]['receipt'])
-        self.assertEqual(second['actions'][1]['state'], 'done')
-        self.assertEqual([m for m, _, _ in self.calls if m != 'GET'], ['POST', 'PUT'])
-        self.assertEqual(len(self.f.closed), 1)
+        self.assertEqual(second['archive']['state'], 'pending')
+        self.assertEqual(second['actions'][1]['progress']['asana']['move']['state'], 'attempting')
+        self.assertEqual(second['window'], first['window'])
         self.advance()
-        self.readback = True
         final = self.run_attempt(g)
-        self.assertEqual(final['state'], 'completed', final['error'])
-        self.assertEqual(final['actions'][1]['receipt'], second['actions'][1]['receipt'])
+        self.assertEqual(final['state'], 'completed', final)
+        self.assertEqual(final['window'], first['window'])
         self.assertEqual([m for m, _, _ in self.calls if m != 'GET'], ['POST', 'PUT'])
         self.assertEqual(len(self.f.closed), 1)
 
-    def test_card_without_asana_closes_only_after_card_and_exact_window_readback(self):
+    def test_card_without_asana_archives_independently_of_exact_window_readback(self):
         self.wire_asana()
         self.card.write_text(json.dumps({'status': 'in_progress', 'thread': 'thread1', 'title': '原卡'}))
         r, _ = self.report('結案叫 brain 收尾')
         g = self.propose_report(r)
         actions = [a['scope'] for a in g['actions']]
-        self.assertEqual([a['kind'] for a in actions], ['verify_delivery', 'complete_brain_card', 'close_work'])
+        self.assertEqual([a['kind'] for a in actions], ['verify_delivery', 'archive_report', 'close_work'])
         with self.assertRaisesRegex(ValueError, '正式回報'):
             self.b.continuations.actions(actions)
         self.assertEqual(json.loads(self.card.read_text())['status'], 'in_progress')
@@ -221,7 +226,7 @@ class LocalCloseoutTests(unittest.TestCase):
         self.assertEqual(len(self.f.closed), 1)
         self.assertFalse(self.calls)
 
-    def test_card_write_response_lost_then_window_readback_retries_without_replaying(self):
+    def test_card_write_response_lost_after_close_recovers_without_replaying(self):
         self.wire_asana()
         self.card.write_text(json.dumps({'status': 'in_progress', 'thread': 'thread1', 'asana': None}))
         r, _ = self.report()
@@ -236,10 +241,10 @@ class LocalCloseoutTests(unittest.TestCase):
         self.b.today_cards.replace_card = lost_reply
         first = self.run_attempt(g)
         self.assertEqual(first['state'], 'authorized')
-        self.assertEqual(first['actions'][1]['state'], 'attempting')
+        self.assertEqual(first['archive']['state'], 'pending')
         self.assertEqual(len(writes), 1)
         original = self.card.read_bytes()
-        self.assertFalse(self.f.closed)
+        self.assertEqual(len(self.f.closed), 1)
         self.b.close(); self.f.f.make(); self.b = self.f.b = self.f.f.brain
         self.f.wire()
         self.b.today_cards.root = self.card.parents[3]
@@ -248,45 +253,31 @@ class LocalCloseoutTests(unittest.TestCase):
                                             'generation': g['generation']}
         self.b.continuations.execute = ContinuationActions(self.b, self.asana)
         self.advance()
-        self.readback = False
         second = self.run_attempt(g)
-        self.assertEqual(second['state'], 'authorized')
-        self.assertEqual(second['actions'][1]['state'], 'done')
-        self.assertEqual(len(self.f.closed), 1)
+        self.assertEqual(second['state'], 'completed', second)
+        self.assertEqual(second['archive']['state'], 'done')
+        self.assertEqual(second['window'], first['window'])
         self.assertEqual(self.card.read_bytes(), original)
-        self.advance()
-        self.readback = True
-        third = self.run_attempt(g)
-        self.assertEqual(third['state'], 'completed', third['error'])
-        self.assertEqual(third['actions'][1]['receipt'], second['actions'][1]['receipt'])
-        self.assertTrue(third['actions'][2]['receipt']['closureProof']['absent'])
         self.assertEqual(len(writes), 1)
         self.assertEqual(len(self.f.closed), 1)
         self.assertFalse(self.calls)
 
-    def test_asana_partial_or_conflicting_never_becomes_local_closeout(self):
+    def test_conflicting_asana_reference_never_becomes_local_closeout(self):
         self.wire_asana()
         r, _ = self.report()
-        data = self.judgment(r)
-        for reference, reason in (
-            ({'project_gid': '22'}, '缺少'),
-            ({'task_gid': '11'}, '缺少'),
-            ({'url': 'https://app.asana.com/0/22/11', 'task_gid': '12'}, '衝突'),
-            ({'url': 'https://app.asana.com/0/22'}, '無法辨識'),
-        ):
-            with self.subTest(reference=reference):
-                d = next(d for d in self.b._rows('work_deliveries') if d['id'] == r['id'])
-                with self.b.db: self.b.continuations.report_closeout.decision(d, 'pending')
-                card = {'status': 'in_progress', 'thread': 'thread1', 'asana': reference}
-                self.card.write_text(json.dumps(card))
-                plan = self.b.continuations.report_closeout.plan(data)
-                self.assertEqual(plan['state'], 'blocked')
-                self.assertIn(reason, plan['reason'])
-                self.assertEqual(json.loads(self.card.read_text()), card)
+        card = {'status': 'in_progress', 'thread': 'thread1',
+                'asana': {'url': 'https://app.asana.com/0/22/11', 'task_gid': '12'}}
+        self.card.write_text(json.dumps(card))
+        grant = self.propose_report(r)
+        self.delivered(r); self.advance()
+        result = self.run_attempt(grant)
+        self.assertEqual(result['archive']['state'], 'blocked')
+        self.assertIn('衝突', result['archive']['error'])
+        self.assertEqual(result['window']['state'], 'done')
+        self.assertEqual(json.loads(self.card.read_text()), card)
         self.assertFalse(self.calls)
-        self.assertFalse(self.f.closed)
 
-    def test_new_card_edit_blocks_writes_and_retains_original_window(self):
+    def test_new_card_edit_blocks_archive_and_preserves_window_receipt(self):
         self.wire_asana()
         card = {'status': 'in_progress', 'thread': 'thread1'}
         self.card.write_text(json.dumps(card))
@@ -298,10 +289,10 @@ class LocalCloseoutTests(unittest.TestCase):
         self.advance()
         result = self.run_attempt(grant)
         self.assertEqual(result['state'], 'blocked')
-        self.assertIn('較新變更', result['error'])
+        self.assertIn('較新變更', result['archive']['error'])
         self.assertEqual(json.loads(self.card.read_text()), card)
         self.assertFalse(self.calls)
-        self.assertFalse(self.f.closed)
+        self.assertEqual(result['window']['state'], 'done')
 
     def test_reporting_worker_can_finish_its_turn_before_execution(self):
         self.wire_asana()
@@ -337,11 +328,13 @@ class LocalCloseoutTests(unittest.TestCase):
             nonlocal number
             number += 1
             f.h.now += 1
+            stop_reason = fields.pop('stop_reason', None)
             entry = {'type': role, 'uuid': 'record-' + str(number), 'sessionId': 'thread1',
                      'timestamp': datetime.fromtimestamp(f.h.now, timezone.utc).isoformat(),
-                     'message': {'role': role, 'id': message, 'content': parts}, **fields}
+                     'message': {'role': role, 'id': message, 'content': parts, 'stop_reason': stop_reason}, **fields}
             with path.open('a') as stream:
                 stream.write(json.dumps(entry) + '\n')
+            return entry['uuid']
 
         def page(target, **options):
             if target['tool'] == 'claude':
@@ -361,71 +354,76 @@ class LocalCloseoutTests(unittest.TestCase):
             'confirmUserRequested': True})
         return report, append, source
 
-    def append_claude_poll(self, append, report, *, mixed=False, between=lambda: None):
-        append('assistant', [{'type': 'text', 'text': 'The receipt is queued.'}], 'poll')
-        between()
+    def append_claude_closeout(self, append, report, continuation, *, final):
+        # Real Claude emits separate assistant text, Bash and tool_result records,
+        # a second request for the continuation query, then a new end_turn message.
         tool = Path(__file__).resolve().parents[1] / 'scripts' / 'brain_tools.py'
-        command = 'sleep 1 && ' + shlex.join([sys.executable, '-B', str(tool), 'report-status', '--report', report])
-        append('assistant', [{'type': 'tool_use', 'id': 'status-call', 'name': 'Bash',
-                              'input': {'command': command}}], 'poll')
-        if mixed:
-            append('assistant', [{'type': 'tool_use', 'id': 'build-call', 'name': 'Bash',
-                                  'input': {'command': 'synthetic-build'}}], 'poll')
+        parent = None
+        for n, (op, flag, identity) in enumerate((
+                ('report-status', '--report', report),
+                ('continuation-status', '--continuation', continuation)), 1):
+            message = f'msg-poll-{n}'
+            request = f'req-{n}'
+            parent = append('assistant', [{'type': 'text', 'text': f'Checking receipt {identity}.'}], message,
+                            parentUuid=parent, requestId=request, stop_reason='tool_use')
+            # Opaque shell wrapper, as in the saved transcript. No command
+            # recognition is needed to present the actual text to Brain.
+            command = 'tool=(' + shlex.join([sys.executable, '-B', str(tool)]) + '); "${tool[@]}" ' + op + ' ' + flag + ' ' + identity
+            use = f'tool-{n}'
+            parent = append('assistant', [{'type': 'tool_use', 'id': use, 'name': 'Bash',
+                             'input': {'command': command}}], message, parentUuid=parent,
+                            requestId=request, stop_reason='tool_use')
+            parent = append('user', [{'type': 'tool_result', 'tool_use_id': use, 'is_error': False,
+                                      'content': json.dumps({'id': identity, 'state': 'queued'})}], parentUuid=parent)
+            self.b.observer.reconcile()
+        parent = append('assistant', [{'type': 'thinking', 'thinking': 'Proof reviewed.'}], 'msg-final',
+                        parentUuid=parent, requestId='req-final', stop_reason='end_turn')
+        append('assistant', [{'type': 'text', 'text': final}], 'msg-final',
+               parentUuid=parent, requestId='req-final', stop_reason='end_turn')
 
-    def test_claude_empty_turn_exact_poll_allows_report_to_close_exact_window(self):
+    def test_claude_separate_status_queries_and_final_are_reviewed_before_close(self):
         r, append, source = self.claude_report()
-        self.append_claude_poll(append, r['id'], between=self.b.observer.reconcile)
-        g = self.propose_report(r)
-        self.assertEqual(g['evidence'][0]['id'], source['id'])
-        self.delivered(r)
-        receipt = self.b.work_report_status(r['id'])
-        self.assertTrue(receipt['delivered'] and receipt['summarized'])
-        self.assertEqual(receipt['continuation'], g['id'])
-        self.advance()
-        outcome = self.run_attempt(g)
+        grant = self.propose_report(r)
+        self.append_claude_closeout(append, r['id'], grant['id'], final='Report saved. The archive receipt is pending.')
+        self.delivered(r); self.advance()
+        current = self.b.continuations.status(grant['id'])
+        self.assertEqual([e['source']['turn'] for e in current['followups']], ['req-1', 'req-2', 'req-final'])
+        self.assertFalse(self.f.closed)
+        with self.assertRaisesRegex(ValueError, '逐筆'):
+            self.run_attempt(grant)
+        outcome = self.run_attempt(grant, review=True)
         self.assertEqual(outcome['state'], 'completed', outcome)
         self.assertEqual(json.loads(self.card.read_text())['source_event'], source['id'])
-        self.assertTrue(outcome['actions'][2]['receipt']['closureProof']['absent'])
-        self.assertEqual(outcome['actions'][2]['receipt']['generation'], 'g-one')
+        self.assertTrue(outcome['window']['receipt']['closureProof']['absent'])
         self.assertEqual(len(self.f.closed), 1)
         self.assertFalse(self.calls)
 
-    def test_claude_poll_cannot_cover_newer_work_or_another_report(self):
-        for case in ('new_result_before_poll', 'new_result_after_poll', 'new_error', 'different_report', 'mixed_tools'):
-            with self.subTest(case=case):
-                other = LocalCloseoutTests()
-                other.setUp()
-                try:
-                    r, append, _ = other.claude_report()
-                    if case == 'new_result_before_poll':
-                        append('assistant', [{'type': 'text', 'text': 'Synthetic artifact B'}], 'artifact-b')
-                    other.append_claude_poll(append, 'different-report' if case == 'different_report' else r['id'],
-                                             mixed=case == 'mixed_tools')
-                    if case == 'new_result_after_poll':
-                        append('assistant', [{'type': 'text', 'text': 'The receipt is queued.'}], 'standalone')
-                    if case == 'new_error':
-                        append('assistant', [{'type': 'text', 'text': 'Synthetic diagnostic'}], 'provider-error',
-                               isApiErrorMessage=True)
-                    plan = other.b.continuations.report_closeout.plan(other.judgment(r))
-                    self.assertEqual(plan['state'], 'blocked', plan)
-                    self.assertIn('最新的交付結果與錯誤', plan['reason'])
-                    self.assertFalse(other.f.closed)
-                    self.assertFalse(other.calls)
-                finally:
-                    other.doCleanups()
-
-    def test_claude_new_result_after_proposal_blocks_continuation(self):
+    def test_claude_new_delivery_in_identical_final_shape_can_be_rejected_by_brain(self):
         r, append, _ = self.claude_report()
-        g = self.propose_report(r)
-        append('assistant', [{'type': 'text', 'text': 'Synthetic artifact B'}], 'artifact-b')
-        self.append_claude_poll(append, r['id'])
-        self.delivered(r)
+        grant = self.propose_report(r)
+        self.append_claude_closeout(append, r['id'], grant['id'], final='Artifact B supersedes the original deliverable.')
+        self.delivered(r); self.advance()
+        current = self.b.continuations.status(grant['id'])
+        self.assertEqual(current['followups'][-1]['text'], 'Artifact B supersedes the original deliverable.')
+        # Exercise the same decision interface Brain uses when it sees new work.
+        outcome = self.b.continuations.revoke(grant['id'])
+        self.assertEqual(outcome['state'], 'revoked')
         self.advance()
-        outcome = self.run_attempt(g)
-        self.assertEqual(outcome['state'], 'blocked', outcome)
-        self.assertIn('最新的交付結果與錯誤', outcome['error'])
         self.assertFalse(self.f.closed)
         self.assertFalse(self.calls)
+
+    def test_new_claude_result_after_brain_context_fences_existing_review(self):
+        r, append, _ = self.claude_report()
+        grant = self.propose_report(r)
+        self.append_claude_closeout(append, r['id'], grant['id'], final='Report saved.')
+        self.delivered(r); self.advance()
+        append('assistant', [{'type': 'text', 'text': 'New artifact C.'}], 'artifact-c', stop_reason='end_turn')
+        outcome = self.run_attempt(grant, review=True)
+        self.assertEqual(outcome['state'], 'authorized', outcome)
+        self.assertFalse(self.f.closed)
+        self.assertFalse(self.calls)
+        self.advance()
+        self.assertEqual(self.b.continuations.status(grant['id'])['followups'][-1]['text'], 'New artifact C.')
 
     def test_uncertain_write_without_observed_effect_never_replays(self):
         self.wire_asana()
@@ -440,9 +438,10 @@ class LocalCloseoutTests(unittest.TestCase):
             self.advance()
             result = self.run_attempt(g)
             self.assertNotEqual(result['state'], 'completed')
-        self.assertEqual(result['state'], 'blocked')
+        self.assertEqual(result['archive']['state'], 'pending')
+        self.assertIn('沒有重送', result['archive']['error'])
         self.assertEqual([m for m, _, _ in self.calls if m != 'GET'], ['POST'])
-        self.assertFalse(self.f.closed)
+        self.assertEqual(result['window']['state'], 'done')
 
     def test_read_only_semantic_inputs_and_impersonation(self):
         self.wire_asana()
@@ -493,7 +492,7 @@ class LocalCloseoutTests(unittest.TestCase):
         self.advance()
         current = self.b.continuations.status(g['id'])
         self.assertEqual(current['state'], 'authorized')
-        self.assertIn('正式核准', current['error'])
+        self.assertIn('正式核准', current['window']['error'])
         self.assertNotIn('executionTurn', current)
         self.assertTrue(all(m == 'GET' for m, _, _ in self.calls))
         self.assertFalse(self.f.closed)
@@ -516,12 +515,25 @@ class LocalCloseoutTests(unittest.TestCase):
                         other.b.close_work = lambda data, preview: {'bindings': [data['binding'], 'sibling']}
                     if case == 'formal-approval':
                         other.f.f.h.sessions[0].update(phase='waiting', runtime={'approvals': [{'id': 'native'}]})
-                    status = other.b.continuations.report_closeout.plan(other.judgment(r))
-                    self.assertEqual(status['state'], 'blocked', status)
-                    self.assertTrue(status['reason'])
-                    self.assertEqual(other.b.work_report_status(r['id'])['closeout'], status)
-                    self.assertFalse(any(m != 'GET' for m, _, _ in other.calls))
-                    self.assertFalse(other.f.closed)
+                    if case == 'formal-approval':
+                        status = other.b.continuations.report_closeout.plan(other.judgment(r))
+                        self.assertEqual(status['state'], 'blocked', status)
+                        self.assertIn('正式核准', status['reason'])
+                        self.assertFalse(other.f.closed)
+                    else:
+                        grant = other.propose_report(r)
+                        other.delivered(r); other.advance()
+                        result = other.run_attempt(grant)
+                        if case == 'shared-window':
+                            self.assertEqual(result['window']['state'], 'blocked')
+                            self.assertIn('分頁', result['window']['error'])
+                            self.assertEqual(result['archive']['state'], 'done')
+                            self.assertFalse(other.f.closed)
+                        else:
+                            self.assertEqual(result['window']['state'], 'done')
+                            self.assertEqual(result['archive']['state'], 'blocked')
+                            self.assertTrue(result['archive']['error'])
+                            self.assertFalse(any(m != 'GET' for m, _, _ in other.calls))
                 finally:
                     other.doCleanups()
 

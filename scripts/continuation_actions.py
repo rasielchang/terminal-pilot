@@ -1,10 +1,12 @@
 """Fixed closeout operations; no shell, arbitrary URL, approval or task creation."""
+from datetime import datetime, timezone
 import json
 import os
 import re
 from urllib.parse import quote
 from urllib.request import Request, build_opener, ProxyHandler
 from brain_service import ACTIVE, running, waiting
+from brain_today import STOPPED
 
 
 TASK_FIELDS = 'gid,resource_subtype,name,notes,completed,parent.gid,due_on,due_at,assignee.gid,tags.gid,memberships.project.gid,memberships.section.gid'
@@ -21,10 +23,7 @@ class ContinuationActions:
         if preview.get('bindings') != [grant['binding']]:
             raise ValueError('原視窗包含其他工作或分頁；請先處理，保留視窗。')
 
-    def prepare_report_closeout(self, grant, mapping, month):
-        self.preview_close(grant)
-        if not self.o.closure_status:
-            raise ValueError('此平台無法回讀原視窗世代；保留視窗。')
+    def prepare_archive(self, mapping, month):
         task, project = mapping['task'], mapping['project']
         if not task:
             return {'kind': 'complete_brain_card', 'card': mapping['card']}
@@ -59,6 +58,8 @@ class ContinuationActions:
     def __call__(self, grant, action, check):
         scope = action['scope']
         report = grant.get('reportPlan')
+        if scope['kind'] == 'archive_report':
+            return self.archive_report(grant, action, check)
         if scope['kind'] == 'complete_brain_card':
             if not report or scope['card'] != report['mapping']['card']:
                 raise ValueError('原工作卡結案缺少精確正式回報授權。')
@@ -84,11 +85,13 @@ class ContinuationActions:
                                   lambda progress: self.o.continuations.checkpoint(grant['id'], action['id'], progress))
         if scope['kind'] != 'close_work': raise ValueError('不支援的接續動作。')
         if report and action.get('progress', {}).get('submitted'):
+            if report.get('independent'):
+                check()
             proof = self.o.closure_status(grant)
             if (proof.get('reliable') and proof.get('absent') and proof.get('generation') == grant['generation']):
                 return self.close_receipt(grant, proof, action['progress'].get('native'))
             raise OSError('原關窗已送出，等待精確世代的關閉證據；沒有重送。')
-        if report:
+        if report and not report.get('independent'):
             record, _ = check()
             prior = grant['actions'][1]
             archive = prior['scope']
@@ -115,7 +118,15 @@ class ContinuationActions:
         if report:
             self.o.continuations.checkpoint(grant['id'], action['id'], {'submitted': True})
             data.update(generation=grant['generation'], thread=grant['workerThread'])
-        result = self.o.close_work(data)
+        try:
+            result = self.o.close_work(data)
+        except (OSError, ValueError) as error:
+            if report and report.get('independent'):
+                failure = getattr(error, 'diagnostic', {})
+                if failure.get('delivery') == 'not_started':
+                    self.o.continuations.checkpoint(grant['id'], action['id'], {})
+                raise OSError(str(error)) from error
+            raise
         if report:
             if result.get('closed') is not True:
                 raise OSError('原關窗未取得可靠完成證據；沒有重送。')
@@ -125,6 +136,40 @@ class ContinuationActions:
                 raise OSError('關窗後仍待精確世代回讀；沒有重送。')
             return self.close_receipt(grant, proof, result)
         return self.close_receipt(grant, None, result)
+
+    def archive_report(self, grant, action, check):
+        plan = grant['reportPlan']
+        progress = dict(action.get('progress', {}))
+        mapping = plan.get('mapping')
+        if not mapping:
+            raise ValueError(action.get('error') or '待核對原工作卡及既有歸檔位置。')
+
+        def checked():
+            record, session = check()
+            current, card = self.o.today_cards.closeout_card(record, grant['session'])
+            if current != mapping or card['status'] in STOPPED:
+                raise ValueError('原工作卡或 Asana 對應已變更；沒有寫入。')
+            return record, session
+
+        record, _ = checked()
+        if not mapping['task']:
+            with self.o.lock:
+                return self.o.today_cards.finish_closeout_card(record, grant, action, checked)
+
+        def checkpoint(asana_progress):
+            progress['asana'] = asana_progress
+            self.o.continuations.checkpoint(grant['id'], action['id'], progress)
+
+        scope = progress.get('scope')
+        if not scope:
+            month = datetime.fromtimestamp(grant['created'], timezone.utc).astimezone().strftime('%Y/%m')
+            scope = self.prepare_archive(mapping, month)
+            checked()
+            progress['scope'] = scope
+            checkpoint({})
+        if self.month_destination(scope['project'], scope['month']) != scope['section']:
+            raise ValueError('Asana 月份區段對應已變更；請核對原任務。')
+        return complete_asana(scope, self.asana, checked, progress.get('asana'), checkpoint)
 
     @staticmethod
     def close_receipt(grant, proof, native):

@@ -231,6 +231,10 @@ The hook itself neither classifies the user's wording nor sends a report.
    means an exact original Brain turn is known, and `summarized` requires a visible
    final assistant event in that turn. `summary` identifies that final event.
    An interrupted/failed turn or missing final output is not claimed summarized.
+   When the original Brain authorizes closeout, query the linked receipt with
+   `continuation-status --continuation ID`. Report its current state and end
+   the worker turn so Pilot can observe the original window idle. The window
+   and archive each have their own readback.
 
 Formal paired repair can supply `--session UUID --worker-thread THREAD` to reuse
 an already recorded human request and result. This is an audited recovery by the

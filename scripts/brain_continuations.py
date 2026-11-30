@@ -8,9 +8,10 @@ import copy
 import math
 import threading
 from brain_observer import digest
-from brain_report_closeout import ReportCloseout, WorkerNotIdle
+from brain_report_closeout import ReportCloseout, WorkerNotIdle, report_source
+from brain_context import report_input
 from brain_service import ACTIVE, running, waiting
-from brain_today import TodayCards
+from brain_today import TodayCards, STOPPED
 
 
 class Continuations:
@@ -18,6 +19,7 @@ class Continuations:
         self.o, self.execute = owner, execute
         self.report_closeout = ReportCloseout(self)
         self.run_lock = threading.Lock()
+        self.window_lock = threading.Lock()
         with owner.lock, owner.db:
             owner.db.execute('CREATE TABLE IF NOT EXISTS continuations(id TEXT PRIMARY KEY,data TEXT NOT NULL)')
             if owner._get('localContinuationSince') is None:
@@ -45,8 +47,15 @@ class Continuations:
                         m.get('phase') == 'final_answer' and m.get('text', '').strip()), None)
                     if final: g['summary'] = {k: final.get(k) for k in ('id', 'turn', 'cursor')}
             self.o._save('continuations', g)
+            if g.get('reportPlan', {}).get('independent'):
+                g['archive'] = self.action_status(g['actions'][1])
+                g['window'] = self.action_status(g['actions'][2])
             return copy.deepcopy(g) | {'delivered': bool(g['brainTurn']), 'summarized': bool(g.get('summary')),
                 'receiptURL': '/continuation.html#' + identity}
+
+    @staticmethod
+    def action_status(action):
+        return {k: action[k] for k in ('state', 'error', 'receipt') if k in action}
 
     @staticmethod
     def actions(values, *, reported=False):
@@ -56,10 +65,13 @@ class Continuations:
         for a in values:
             if not isinstance(a, dict): raise ValueError('接續動作格式錯誤。')
             kind = a.get('kind')
-            keys = ({'kind'} if kind in {'verify_delivery', 'close_work'} else
+            keys = ({'kind'} if kind in {'verify_delivery', 'close_work', 'archive_report'} else
                     {'kind', 'card'} if kind == 'complete_brain_card' else {'kind', 'task', 'project', 'section', 'month'})
-            if kind not in {'verify_delivery', 'close_work', 'asana_complete_existing', 'complete_brain_card'} or set(a) != keys or kind in seen:
+            if kind not in {'verify_delivery', 'close_work', 'asana_complete_existing', 'complete_brain_card', 'archive_report'} or set(a) != keys or kind in seen:
                 raise ValueError('接續不支援此動作；合併、部署、刪除及正式核准不能轉授。')
+            if kind == 'archive_report' and (not reported or values != [
+                    {'kind': 'verify_delivery'}, {'kind': 'archive_report'}, {'kind': 'close_work'}]):
+                raise ValueError('歸檔只接受正式回報核對的原工作。')
             if kind == 'complete_brain_card':
                 if not reported or [item.get('kind') for item in values if isinstance(item, dict)] != ['verify_delivery', 'complete_brain_card', 'close_work']:
                     raise ValueError('原工作卡結案僅接受已核對的正式回報接續。')
@@ -72,14 +84,31 @@ class Continuations:
         if values[0]['kind'] != 'verify_delivery' or ('close_work' in seen and values[-1]['kind'] != 'close_work'):
             raise ValueError('接續須先核對交付，關窗只能是最後一步。')
 
-    def fresh(self, g):
+    def fresh(self, g, *, archive=False):
         o = self.o
         if o.clock() >= g['expires']: raise ValueError('接續授權已到期。')
         if not o.backend or o.backend.data.get('thread') != g['brainThread']:
             raise ValueError('原 Brain thread 已改變。')
-        r, s = o._report_work(g['session'], g['workerThread'])
-        if (r['id'] != g['work'] or s['bindingGeneration'] != g['generation'] or
-                s.get('binding') != g['binding'] or r['sourceRevision'] != g['sourceRevision']):
+        window = g['actions'][-1]
+        if archive and (window['state'] == 'done' or self.close_readback(g)):
+            r = next((r for r in o.observer.records() if r['id'] == g['work'] and r['active']), None)
+            if not r:
+                raise ValueError('原工作沒有可接續的來源。')
+            o.observer._read(r, o.get_state())
+            if (r['coverage'] == 'current' and r.get('runtimeCoverage') == 'confirmed_closed' and
+                    r.get('bindingGeneration') == g['generation'] and r.get('binding') == g['binding']):
+                s = None
+            elif window['state'] != 'done':
+                try:
+                    r, s = o._report_work(g['session'], g['workerThread'])
+                except ValueError as error:
+                    raise WorkerNotIdle('原視窗待精確世代回讀。') from error
+            else:
+                raise ValueError('原工作來源或關窗世代尚未確認。')
+        else:
+            r, s = o._report_work(g['session'], g['workerThread'])
+        if (r['id'] != g['work'] or r['sourceRevision'] != g['sourceRevision'] or
+                s and (s['bindingGeneration'] != g['generation'] or s.get('binding') != g['binding'])):
             raise ValueError('原工作、來源版本或精確綁定已改變。')
         if r.get('instruction', {}).get('event') != g['instruction']:
             raise ValueError('原工作有較晚指令；舊接續停止，保留視窗。')
@@ -167,6 +196,15 @@ class Continuations:
             g['digest'] = digest({k: g[k] for k in ('id', 'proposal', 'original', 'binding', 'brainThread', 'brainFence', 'expires')})
             if report:
                 g.update(report=report['id'], reportPlan=copy.deepcopy(report['closeout']))
+                if g['reportPlan'].get('independent'):
+                    try:
+                        mapping, card = o.today_cards.closeout_card(r, s['id'])
+                        if card['status'] in STOPPED:
+                            raise ValueError('原工作卡已停止或取消。')
+                        g['reportPlan'].update(mapping=mapping,
+                            cardDigest=o.today_cards.card_digest(card) if not mapping['task'] else None)
+                    except (OSError, ValueError) as error:
+                        g['actions'][1]['error'] = str(error)
             g['authorization'] = {'id': 'grant:' + g['digest'], 'digest': g['digest'],
                 'verifiedAt': o.clock(), 'method': 'local_user_instruction',
                 'scope': g['proposal']['actions'], 'source': g['instruction'],
@@ -202,10 +240,82 @@ class Continuations:
             g = self.get(identity)
             if g['state'] != 'completed':
                 g.update(state='revoked', error='已停止接續；已完成動作不會反向重做。')
+                if g.get('reportPlan', {}).get('independent'):
+                    for action in g['actions'][1:]:
+                        if action['state'] == 'pending':
+                            action.update(state='revoked', error='原 Brain 已停止接續。')
                 self.o._save('continuations', g)
             return self.status(identity)
 
+    def verified_report(self, g):
+        report = next((d for d in self.o._rows('work_deliveries') if d['id'] == g['report']), {})
+        remote = self.o.backend.data.get('requests', {}).get(g['report'], {})
+        if (report.get('continuation') != g['id'] or report.get('closeout', {}).get('state') != 'proposed' or
+                remote.get('verifiedInputDigest') != digest(report_input(report_source(report)))):
+            return None
+        return report
+
+    def window_check(self, identity):
+        o = self.o
+        with o.lock, o.db:
+            g = self.get(identity)
+            if (g['state'] not in {'authorized', 'queued'} or o._get('paused', False) or
+                    not self.verified_report(g) or g['authorization']['scope'] != g['proposal']['actions']):
+                raise ValueError('沒有有效的原回報及精確關窗授權。')
+            if self.close_readback(g):
+                return None
+            active = o.backend.current_turn()
+            if active.get('status') == 'inProgress':
+                inputs = [i for i in active.get('items', []) if i.get('type') == 'userMessage']
+                content = inputs[0].get('content', []) if len(inputs) == 1 else []
+                requests = o.backend.data.get('requests', {})
+                if (len(content) != 1 or content[0].get('type') != 'text' or
+                        not any(entry.get('turn') == active['id'] and
+                                entry.get('inputDigest') == digest(content[0].get('text', ''))
+                                for entry in requests.values())):
+                    raise WorkerNotIdle('Brain 原回合仍待核對；關窗尚未送出。')
+            record, session = self.fresh(g)
+            self.report_closeout.idle(session)
+            self.report_closeout.delivered_result(record, g['proposal']['sources'], g['original'],
+                                                  g['report'], defer_claude=True)
+            if [e['id'] for e in self.report_closeout.followups(record, g)] != g.get('reviewedResults', []):
+                raise WorkerNotIdle('後續正文待原 Brain 核對。')
+            return record, session
+
+    def advance_windows(self):
+        """An authorized idle window does not wait for the archive turn or network."""
+        o = self.o
+        if not self.window_lock.acquire(blocking=False):
+            return
+        try:
+            with o.lock:
+                candidates = [g['id'] for g in o._rows('continuations') if
+                    g.get('reportPlan', {}).get('independent') and g['state'] == 'authorized' and
+                    g['actions'][2]['state'] not in {'done', 'blocked'} and g.get('retryAt', 0) <= o.clock()]
+            for identity in candidates:
+                try:
+                    verified = self.window_check(identity)
+                except (ValueError, OSError) as error:
+                    with o.lock, o.db:
+                        g = self.get(identity)
+                        if g['state'] == 'authorized':
+                            g['actions'][2]['error'] = str(error)
+                            o._save('continuations', g)
+                    continue
+                with o.lock, o.db:
+                    g = self.get(identity)
+                    if g['state'] != 'authorized':
+                        continue
+                    if verified is not None and g['actions'][0]['state'] != 'done':
+                        g['actions'][0].update(state='done', receipt={'verified': True,
+                            'sources': g['proposal']['sources'], 'reviewedResults': g.get('reviewedResults', [])})
+                    o._save('continuations', g)
+                self.independent_step(g, 2, lambda: self.window_check(identity))
+        finally:
+            self.window_lock.release()
+
     def stage(self):
+        self.advance_windows()
         o = self.o
         with o.lock, o.db:
             for g in o._rows('continuations'):
@@ -221,8 +331,25 @@ class Continuations:
                         if g.get('reportPlan') and (report.get('continuation') != g['id'] or
                                 report.get('closeout', {}).get('state') != 'proposed'):
                             raise ValueError('正式回報與收尾授權無法配對；保留原工作。')
+                    independent = g.get('reportPlan', {}).get('independent')
                     readback = self.close_readback(g)
-                    if not readback:
+                    if independent:
+                        if not self.verified_report(g):
+                            continue
+                        r, session = self.fresh(g, archive=True)
+                        if session:
+                            try:
+                                self.report_closeout.idle(session)
+                            except WorkerNotIdle as error:
+                                g['actions'][2]['error'] = str(error)
+                                o._save('continuations', g)
+                                continue
+                        self.report_closeout.delivered_result(r, g['proposal']['sources'], g['original'],
+                                                             g['report'], defer_claude=True)
+                        g['followups'] = self.report_closeout.followups(r, g)
+                        if r.get('result', {}).get('event') not in g['proposal']['sources']:
+                            g['latestWorkerResult'] = r.get('result')
+                    elif not readback:
                         r, session = self.fresh(g)
                         if g.get('reportPlan'):
                             try: self.report_closeout.idle(session)
@@ -243,8 +370,18 @@ class Continuations:
                     o._save('turns', {'id': turn_id, 'goal': 0, 'topic': '', 'state': 'queued',
                         'brainThread': g['brainThread'], 'trigger': {'kind': 'authorized_continuation', 'continuation': g['id']}})
                     o._set('enabled', True)
+                except (WorkerNotIdle, OSError) as error:
+                    if g.get('reportPlan', {}).get('independent'):
+                        g['error'] = str(error)
+                        o._save('continuations', g)
+                    continue
                 except ValueError as error:
-                    g.update(state='blocked', error=str(error)); o._save('continuations', g)
+                    g.update(state='blocked', error=str(error))
+                    if g.get('reportPlan', {}).get('independent'):
+                        for action in g['actions'][1:]:
+                            if action['state'] != 'done':
+                                action.update(state='blocked', error=str(error))
+                    o._save('continuations', g)
                     if g.get('jobOutcome') or g.get('report'):
                         turn_id = g['id'] + ':blocked'
                         g.update(executionTurn=turn_id, brainTurn='', modelDone=False, summary=None)
@@ -310,8 +447,10 @@ class Continuations:
 
     def defer_retry(self, g, reason):
         attempts = g.get('retryCount', 0)
-        if g.get('reportPlan') and attempts < 2 and self.o.clock() < g['expires']:
-            g.update(state='authorized', retryCount=attempts + 1, retryAt=self.o.clock() + 2 ** (attempts + 1),
+        independent = g.get('reportPlan', {}).get('independent')
+        if g.get('reportPlan') and (attempts < 2 or independent) and self.o.clock() < g['expires']:
+            delay = 2 ** min(attempts + 1, 10)
+            g.update(state='authorized', retryCount=attempts + 1, retryAt=self.o.clock() + delay,
                      error=reason)
         else:
             g.update(state='blocked', error=reason)
@@ -323,12 +462,12 @@ class Continuations:
     def interrupted(self, g, reason):
         if self.fully_verified(g):
             g.update(state='completed', error='')
-        elif any(a['state'] == 'attempting' for a in g['actions']):
+        elif g.get('reportPlan', {}).get('independent') or any(a['state'] == 'attempting' for a in g['actions']):
             self.defer_retry(g, reason)
         else:
             g.update(state='blocked', error=reason)
 
-    def execution_check(self, identity, *, readback=False):
+    def execution_check(self, identity, *, readback=False, archive=False):
         o = self.o
         with o.lock, o.db:
             g = self.get(identity)
@@ -346,7 +485,16 @@ class Continuations:
             if readback:
                 if not self.close_readback(g): raise ValueError('沒有可回讀的原關窗送出收據。')
                 return None
-            record, session = self.fresh(g)
+            independent = g.get('reportPlan', {}).get('independent')
+            record, session = self.fresh(g, archive=archive and independent)
+            if independent:
+                self.report_closeout.delivered_result(record, g['proposal']['sources'], g['original'],
+                                                     g['report'], defer_claude=True)
+                if [e['id'] for e in self.report_closeout.followups(record, g)] != g.get('reviewedResults', []):
+                    raise WorkerNotIdle('原專員有尚待 Brain 核對的後續正文。')
+                if session:
+                    self.report_closeout.idle(session)
+                return record, session
             if g.get('reportPlan'):
                 self.report_closeout.idle(session)
                 self.report_closeout.delivered_result(record, g['proposal']['sources'], g['original'], g['report'])
@@ -355,7 +503,7 @@ class Continuations:
             return record, session
 
     def run(self, data):
-        if set(data) != {'thread', 'turn', 'continuation'}: raise ValueError('接續執行只接受原 Brain turn 與收據。')
+        if set(data) - {'reviewedResults'} != {'thread', 'turn', 'continuation'}: raise ValueError('接續執行只接受原 Brain turn 與收據。')
         o = self.o
         with o.lock, o.db:
             g = self.get(data['continuation'])
@@ -372,8 +520,16 @@ class Continuations:
                 raise ValueError('不是此授權接續的原 Brain 執行回合。')
             if g['state'] == 'completed': return self.status(g['id'])
             if g['state'] != 'queued' or not g.get('authorization'): raise ValueError('接續沒有有效授權。')
+            independent = g.get('reportPlan', {}).get('independent')
+            if not independent and 'reviewedResults' in data:
+                raise ValueError('舊接續無法接受後續正文判讀。')
+            reviewed = data.get('reviewedResults', [])
+            if independent and reviewed != [e['id'] for e in g.get('followups', [])]:
+                raise ValueError('Brain 須逐筆核對本輪全部後續正文。')
         if not self.run_lock.acquire(blocking=False): return self.status(g['id'])
         try:
+            if independent:
+                return self.run_independent(g['id'], reviewed)
             for index in range(len(g['actions'])):
                 with o.lock, o.db:
                     g = self.get(data['continuation'])
@@ -417,6 +573,64 @@ class Continuations:
                 o._save('continuations', current)
         finally: self.run_lock.release()
         return self.status(g['id'])
+
+    def independent_step(self, g, index, check):
+        o = self.o
+        identity = g['id']
+        with o.lock, o.db:
+            g = self.get(identity)
+            action = g['actions'][index]
+            if g['state'] not in {'authorized', 'queued'} or action['state'] in {'done', 'blocked'}:
+                return action['state']
+            action.update(state='attempting', authorization=g['authorization']['id'], started=o.clock())
+            o._save('continuations', g)
+        try:
+            if index == 0:
+                check()
+                receipt = {'verified': True, 'sources': g['proposal']['sources'],
+                           'reviewedResults': g.get('reviewedResults', [])}
+            else:
+                receipt = self.execute(g, action, check)
+            if receipt.get('verified') is not True:
+                raise ValueError('動作尚無可核對完成證據。')
+            outcome = {'state': 'done', 'receipt': receipt, 'finished': o.clock(), 'error': ''}
+        except (ValueError, OSError) as error:
+            outcome = {'state': 'pending' if isinstance(error, (OSError, WorkerNotIdle)) else 'blocked',
+                       'error': str(error)}
+        with o.lock, o.db:
+            current = self.get(identity)
+            current['actions'][index].update(outcome)
+            o._save('continuations', current)
+        return outcome['state']
+
+    def run_independent(self, identity, reviewed):
+        o = self.o
+        with o.lock, o.db:
+            g = self.get(identity)
+            if g['state'] != 'queued':
+                return self.status(identity)
+            g['reviewedResults'] = reviewed
+            o._save('continuations', g)
+        checked = lambda: self.execution_check(identity, archive=True)
+        if self.independent_step(g, 0, checked) == 'done':
+            def check_window():
+                with o.lock:
+                    current = self.get(identity)
+                    return self.execution_check(identity, readback=bool(self.close_readback(current)))
+            with self.window_lock:
+                self.independent_step(g, 2, check_window)
+            self.independent_step(g, 1, checked)
+        with o.lock, o.db:
+            g = self.get(identity)
+            if g['state'] == 'queued':
+                if self.fully_verified(g):
+                    g.update(state='completed', error='')
+                elif any(a['state'] in {'pending', 'attempting'} for a in g['actions']) and g['actions'][0]['state'] != 'blocked':
+                    self.defer_retry(g, '仍有接續動作待核對。')
+                else:
+                    g.update(state='blocked', error='請依個別收據核對待辦。')
+                o._save('continuations', g)
+        return self.status(identity)
 
     def notices(self):
         return {g.get('brainTurn'): {'notify': True, 'noticeID': g['id'], 'attentionIDs': [g['id']]}
