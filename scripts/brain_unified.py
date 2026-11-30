@@ -465,11 +465,22 @@ class UnifiedBrain(BrainAttachments, ReportingAPI, BrainService):
             field = 'session' if kind=='dispatches' else 'target'
             schema['properties'][kind]['items']['properties'][field]['enum'] = ids or ['no-target']
             if not ids: schema['properties'][kind]['maxItems'] = 0
+        archive_context = {}
+        if source.get('archiveOnly'):
+            archive_context['archiveOnly'] = True
+        if value['turn']['trigger']['kind'] == 'user':
+            pending = self.continuations.pending_archives(value['thread'])
+            if value.get('view', {}).get('mode') == 'status':
+                works = set(value['view']['works'])
+                pending = [item for item in pending if item['work'] in works]
+            if pending:
+                archive_context['pendingArchives'] = pending
         return {'contextID': value['id'], 'turn':value['turnID'], 'scope':value['source']['scope'],
                 'sessionDiagnostics':value['source'].get('sessionDiagnostics',{}),
                 'sessionPolicy': {'default':'new', 'continuations':routes,
                     'rule':'New tasks require mode=new. Existing conversations only accept their bound topic. A failed new launch never authorizes resume.'},
                 'continuation':value['source'].get('continuation'), 'explicitReport':value['source'].get('explicitReport'),
+                **archive_context,
                 'reportOnly':value['source'].get('reportOnly',False), 'works':value['source'].get('works',[]),
                 'referenceTopic':value['source'].get('referenceTopic'), 'actionSchema':schema, **{k:value['source'][k] for k in ('topics','sessions','targets','jobs','releasableJobs','dispatchBudget')}}
 

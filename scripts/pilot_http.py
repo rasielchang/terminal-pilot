@@ -156,11 +156,10 @@ class Handler(BaseHTTPRequestHandler):
                 result = app.brain.source(parse_qs(route.query).get('job', [''])[0])
             elif route.path == '/api/brain/continuation-capabilities':
                 if not getattr(app.brain,'continuations',None): raise UnsupportedOperation('此 host 尚未提供已驗證接續。')
-                import os
                 result={'authorizationMethod': 'local_user_instruction',
                     'localMachineTrust': True, 'additionalConfirmationRequired': False,
-                    'asanaCredentialLoaded': bool(os.environ.get('ASANA_TOKEN')),
-                    'actions':['verify_delivery','asana_complete_existing','close_work'],
+                    'archiveOwner': 'brain',
+                    'actions':['verify_delivery','close_work'],
                     'transcriptRoleProvesHuman':False}
             elif route.path == '/api/brain/continuation':
                 if not getattr(app.brain,'continuations',None): raise UnsupportedOperation('此 host 尚未提供已驗證接續。')
@@ -226,13 +225,14 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path in {'/api/brain/report-context','/api/brain/report'}:
                 if not getattr(app.brain,'observer',None): raise UnsupportedOperation('此 host 尚未提供工作觀察。')
                 result=(app.brain.work_report_context if self.path.endswith('report-context') else app.brain.request_work_report)(data)
-            elif self.path in {'/api/brain/continuation-plan','/api/brain/continuation-propose','/api/brain/continuation-revoke','/api/brain/continuation-run'}:
+            elif self.path in {'/api/brain/continuation-plan','/api/brain/continuation-propose','/api/brain/continuation-revoke','/api/brain/continuation-run','/api/brain/continuation-archive'}:
                 if not getattr(app.brain,'continuations',None): raise UnsupportedOperation('此 host 尚未提供已驗證接續。')
                 c=app.brain.continuations
                 if self.path.endswith('-plan'): result=c.report_closeout.plan(data)
                 elif self.path.endswith('-propose'):
                     result=(c.report_closeout.propose if 'report' in data else c.propose)(data)
                 elif self.path.endswith('-run'): result=c.run(data)
+                elif self.path.endswith('-archive'): result=c.record_archive(data)
                 else:
                     if set(data)!={'continuation'}: raise ValueError('需要精確接續收據。')
                     result=c.revoke(data['continuation'])

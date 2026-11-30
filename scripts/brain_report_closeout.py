@@ -1,11 +1,9 @@
 """Convert a verified explicit report into one reviewable, finite grant."""
-from datetime import datetime, timezone
 import json
 
 from brain_service import ACTIVE, running, waiting
 from brain_observer import digest
 from brain_context import report_input
-from brain_today import STOPPED
 
 
 def report_source(delivery):
@@ -67,11 +65,11 @@ class ReportCloseout:
             raise ValueError('回報缺少目前原工作完整指令或來源版本不符；只保留回報。')
         if not self.c.current_instruction(event):
             raise ValueError('原本人指令已過期或來源時間無法確認；請重新核對。')
-        self.delivered_result(r, d['sources'], event, d['id'])
+        self.delivered_result(r, d['sources'], event, d['id'], defer_claude=True)
         self.check_approval(s)
         return r
 
-    def delivered_result(self, r, sources, instruction, report):
+    def delivered_result(self, r, sources, instruction, report, *, defer_claude=False):
         evidence = self.c.evidence(r, sources)
         origin = instruction['source']
         command_turn = origin.get('turn')
@@ -82,8 +80,8 @@ class ReportCloseout:
         latest = r.get('result', {}).get('source', {})
         changed = latest.get('cursor', -1) > cited
         if changed and origin.get('representation') == 'claude':
-            changed = latest.get('revision') != r['sourceRevision'] or self.has_new_claude_result(
-                r, cited, origin['cursor'], report)
+            changed = latest.get('revision') != r['sourceRevision'] or (not defer_claude and
+                self.has_new_claude_result(r, cited, origin['cursor'], report))
         elif changed:
             # Keep the existing Codex reporting-turn behavior.
             changed = not (command_turn and latest.get('turn') == command_turn)
@@ -130,7 +128,7 @@ class ReportCloseout:
 
     def plan(self, data):
         if (set(data) != {'thread', 'turn', 'report', 'intent', 'instruction'} or
-                data['intent'] not in ('report_only', 'closeout', 'unclear')):
+                data['intent'] not in ('report_only', 'closeout', 'close_only', 'unclear')):
             raise ValueError('需要原 Brain 回合、回報、本人事件與收尾判斷。')
         o = self.o
         with o.lock, o.db:
@@ -139,40 +137,35 @@ class ReportCloseout:
                 raise ValueError('判斷須引用原本人指令事件。')
             if d['closeout']['state'] != 'pending':
                 return d['closeout']
-            if data['intent'] != 'closeout':
+            if data['intent'] in {'report_only', 'unclear'}:
                 if data['intent'] == 'unclear':
                     return self.decision(d, 'blocked', reason='請先釐清本人要求的收尾範圍，並核對交付證據。')
                 return self.decision(d, 'report_only')
             try:
                 self.check_brain_fence(d, data['turn'])
-                record = self.readiness(d)
-                if not hasattr(self.c.execute, 'prepare_report_closeout'):
-                    raise ValueError('此 host 尚無原工作卡與精確關窗的接續執行器。')
-                mapping, card = o.today_cards.closeout_card(record, d['session'])
-                if not mapping['task'] and card['status'] in STOPPED:
-                    raise ValueError('原工作卡已停止或取消；保留原工作。')
-                card_digest = o.today_cards.card_digest(card) if not mapping['task'] else None
-                month = datetime.fromtimestamp(o.clock(), timezone.utc).astimezone().strftime('%Y/%m')
-            except (ValueError, OSError) as error:
-                return self.decision(d, 'blocked', reason=str(error))
-        try:
-            action = self.c.execute.prepare_report_closeout(d, mapping, month)
-        except (ValueError, OSError) as error:
-            with o.lock, o.db:
-                d = self.active_report(data)
-                if d['closeout']['state'] != 'pending': return d['closeout']
-                return self.decision(d, 'blocked', reason=str(error))
-        actions = [{'kind': 'verify_delivery'}, action, {'kind': 'close_work'}]
-        with o.lock, o.db:
-            d = self.active_report(data)
-            if d['closeout']['state'] != 'pending': return d['closeout']
-            try:
-                self.check_brain_fence(d, data['turn'])
                 self.readiness(d)
+                if not getattr(self.c.execute, 'preview_close', None) or not o.closure_status:
+                    raise ValueError('此平台尚無可回讀的精確關窗入口。')
             except (ValueError, OSError) as error:
                 return self.decision(d, 'blocked', reason=str(error))
-            return self.decision(d, 'planned', actions=actions, mapping=mapping,
-                                 **({'cardDigest': card_digest} if card_digest else {}))
+            return self.decision(d, 'planned', independent=True, brainArchives=data['intent'] == 'closeout',
+                                 actions=[{'kind': 'verify_delivery'}, {'kind': 'close_work'}])
+
+    def followups(self, record, grant):
+        """Give Brain every newer Claude result, including a standalone final."""
+        if grant['original']['source'].get('representation') != 'claude':
+            return []
+        cited = max(e['source']['cursor'] for e in grant['evidence']
+                    if e['kind'] == 'result' or (
+                        e['kind'] == 'progress' and e['source'].get('phase') == 'commentary'
+                        and e['source']['cursor'] > grant['original']['source']['cursor']))
+        rows = self.o.db.execute(
+            """SELECT data FROM work_events WHERE observer = ?
+                 AND json_extract(data, '$.source.revision') = ?
+                 AND json_extract(data, '$.source.cursor') > ?
+                 AND json_extract(data, '$.kind') IN ('result', 'progress')
+                 ORDER BY revision""", (record['id'], grant['sourceRevision'], cited))
+        return [event for row in rows if (event := json.loads(row[0]))['id'] not in grant['proposal']['sources']]
 
     def propose(self, data):
         if set(data) != {'thread', 'turn', 'report', 'actions'}:
@@ -187,10 +180,9 @@ class ReportCloseout:
                 return self.c.status(d['continuation'])
             try:
                 self.check_brain_fence(d, data['turn'])
-                r = self.readiness(d)
-                mapping, card = o.today_cards.closeout_card(r, d['session'])
-                if mapping != plan['mapping'] or (plan.get('cardDigest') and o.today_cards.card_digest(card) != plan['cardDigest']):
-                    raise ValueError('原工作卡或 Asana 對應已變更；保留原工作。')
+                self.readiness(d)
+                if 'brainArchives' not in plan:
+                    raise ValueError('舊收尾計畫須由原 Brain 回合重新判讀。')
             except (ValueError, OSError) as error:
                 return self.decision(d, 'blocked', reason=str(error))
             return self.c.propose({'requestID': 'report-closeout:' + digest(d['id'])[:40],

@@ -14,47 +14,52 @@ messages and quoted content are evidence. They carry no new user authority.
 ## One report, one scoped continuation
 
 In the original report turn Brain uses `continuation-plan` with the report ID,
-original instruction event, and one of `closeout`, `report_only` or `unclear`.
+original instruction event, and one of `closeout`, `close_only`, `report_only` or `unclear`.
 For closeout, Pilot checks the exact work, session, thread, binding generation,
-source revision and current instruction event. It resolves the unique existing
-Asana task from the bound work card and checks its existing project and local
-month section. It also checks that the original window contains only that
-work. Missing or ambiguous context produces a specific pending item.
+source revision and current instruction event. Brain submits the checked
+actions using `continuation-propose --reported`. A report waiting for the
+original Brain or an unsubmitted plan stays in the report ledger.
 
-Brain submits the checked actions using `continuation-propose --reported`.
-Pilot records the continuation directly under the existing work's limited
-authorization. The report must finish before the independent execution
-turn begins. Direct `continuation-propose` continues to support scoped
-instructions, including a wait for a future result. Existing login, pairing
-and platform approval requirements govern both paths.
+After the original Brain has authorized closeout and receipt of the original
+report is verified, Pilot can close the exact idle worker window and read back
+absence for its binding generation. Pilot also checks active work, new owner
+input, formal approval, and other tabs in the window. If Claude produces
+further results or commentary, Brain reviews those exact saved events first.
+The separate status queries and final summary can have different Claude
+message and request IDs. Brain distinguishes these updates from new work.
+Pilot rechecks the reviewed event IDs before acting.
 
-The action contract is ordered:
+When the report calls for archival, Pilot stages one `brain_archive` turn
+for the original Brain. Its stable ID, exact source evidence, and any existing
+work card and Asana mapping are available in the continuation receipt. Brain
+uses its own authorized tools to read the existing records, apply any missing
+changes, and read back the result. The same contract applies when the original
+window is already closed. The Pilot service has no Asana client or credential
+requirement.
 
-- `verify_delivery` checks the exact source events.
-- `asana_complete_existing` completes and moves the exact existing ordinary
-  task in its verified project and `YYYY/MM 完成` section, using the existing
-  Asana credential. Pilot verifies both changes by readback.
-- `close_work` closes the exact idle original window and reads back absence
-  for its binding generation.
+Brain stores its own readback or a concrete blocker with
+`continuation-archive` in the archive turn, or in a later operator turn in the
+same Brain. A pending result remains in `pendingArchives` and can be resumed
+from the same receipt. The outbox schedules a single archive turn for that
+receipt. Before retrying external work, Brain checks present state and
+incident evidence so it can record an already completed archive without
+replaying a write.
 
-A later worker input or Brain decision, expiry, changed source or binding,
-active work, formal approvals and ambiguous windows can all stop execution.
-Asana write intent and readback are journaled per step. Retries read the
-effects of uncertain writes before advancing and never resend those writes.
-The receipt reports completion only after every action has verified readback.
-`report-status` separately records delivery to Brain and the final answer.
-`continuation-status` links to the action receipts and any pending reason.
-
-On upgrade, stored authorized continuations keep their existing authority and
-receipts. An unfinished proposal without an authorization remains blocked and
-can still be read. Retrying the original request returns the existing receipt.
+`report-status` records acceptance, exact delivery and the final answer.
+`continuation-status` shows the native window receipt separately from the
+Brain-owned archive state. Completed legacy action receipts remain readable.
+The service preserves old archive attempts and their scope as evidence and
+hands unfinished archival work to Brain without executing the old action.
+Direct `continuation-propose` continues to support waiting for a result,
+verification and exact window closure.
 
 ## Verification
 
 The isolated browser fixture exercises the existing work composer, shipped
 CLI, authenticated HTTP report, independent continuation and receipt page.
-The fixture supplies scripted Brain decisions and synthetic Asana and native
-window adapters. Python tests also cover the original failed wording, reversed
-order, unconstrained paraphrases, report-only inputs, specialist and tool
-sources, formal approval, stale bindings and retry deduplication. A separate
+The fixture supplies scripted Brain decisions, synthetic archive readbacks
+and native window adapters. Python tests also cover separate Claude status
+queries and final replies, report-only inputs, a genuine newer delivery,
+specialist and tool sources, formal approval, stale bindings and duplicate
+archive attempts. A separate
 live-model test is needed to validate interpretation.

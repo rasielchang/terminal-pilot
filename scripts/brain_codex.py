@@ -247,7 +247,7 @@ class CodexBrain:
             report = source.get('explicitReport')
             inline = report_input(report) if report else None
             if source.get('continuationOnly'):
-                inline = event_input(identity, {'kind': 'authorized_continuation',
+                inline = event_input(identity, {'kind': 'brain_archive' if source.get('archiveOnly') else 'authorized_continuation',
                                                'continuation': source['continuation']})
             if not record:
                 prompt = inline or (source['userGoal'] if source['trigger']['kind'] == 'user' else '[Pilot 工作事件 ' + identity + '] ' + source['trigger'].get('title','工作') + '有新的回報，請統整原任務結果。')

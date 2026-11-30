@@ -213,47 +213,6 @@ class TodayCards:
             return invalid('原工作卡 Asana 引用缺少既有任務或專案。')
         return tasks.pop(), projects.pop() if projects else ''
 
-    @staticmethod
-    def card_digest(card):
-        return hashlib.sha256(json.dumps(card, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-
-    def finish_closeout_card(self, record, grant, action, check):
-        mapping, card = self.closeout_card(record, grant['session'])
-        plan = grant['reportPlan']
-        if mapping != plan['mapping'] or mapping['task']:
-            raise ValueError('原工作卡或 Asana 對應已變更；保留視窗。')
-        evidence = sorted(grant['evidence'], key=lambda row: row['source']['cursor'])
-        primary = next((row for row in reversed(evidence) if row['text'].strip() and
-                        (row['kind'] == 'result' or row['kind'] == 'progress' and
-                         row['source'].get('phase') == 'commentary' and
-                         row['source']['cursor'] > grant['original']['source']['cursor'])), None)
-        if not primary: raise ValueError('原工作卡缺少可核對的交付結果；保留視窗。')
-        marker = {'action': action['id'], 'report': grant['report'], 'instruction': grant['instruction'],
-                  'sources': [row['id'] for row in evidence]}
-        # The marker and completion fields land in the same atomic replacement.
-        # A lost reply can therefore read the effect without another write.
-        body = {'status': 'completed', 'result': primary['text'], 'source_event': primary['id']}
-        path = self.root / mapping['card']
-        observed = card.get('pilot_closeout')
-        if not isinstance(observed, dict) or any(observed.get(k) != v for k, v in marker.items()):
-            if self.card_digest(card) != plan['cardDigest']:
-                raise ValueError('原工作卡已有較新變更；保留視窗。')
-            raw = path.read_bytes()
-            if json.loads(raw) != card: raise ValueError('原工作卡已有較新變更；保留視窗。')
-            now = datetime.fromtimestamp(self.clock(), timezone.utc).astimezone().isoformat()
-            finished = card.get('completed_at') if card['status'] in DONE else None
-            if stamp(finished) is None: finished = now
-            observed = {**marker, 'completed_at': finished}
-            updated = {**card, **body, 'completed_at': finished, 'updated_at': now,
-                       'pilot_closeout': observed, 'waiting_on_user': None, 'next_action': ''}
-            self.replace_card(path, raw, updated, before_write=check, max_bytes=512_000)
-            card = json.loads(path.read_bytes())
-        if (any(card.get(key) != value for key, value in body.items()) or card.get('pilot_closeout') != observed or
-                card.get('completed_at') != observed.get('completed_at') or stamp(card.get('completed_at')) is None):
-            raise ValueError('原工作卡沒有一致的結案回讀；保留視窗。')
-        return {'verified': True, 'card': mapping['card'], 'completed_at': card['completed_at'],
-                'sources': marker['sources'], 'cardDigest': self.card_digest(card)}
-
     def snapshot(self, sessions=(), records=(), jobs=()):
         now = self.clock()
         today = datetime.fromtimestamp(now, timezone.utc).astimezone().date()

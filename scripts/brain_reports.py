@@ -194,9 +194,13 @@ class ReportingAPI:
                     m.get('role')=='assistant' and m.get('phase')=='final_answer' and m.get('text','').strip()),None)
                 if final and page.get('thread')==d['thread']:
                     d['summary']={k:final.get(k) for k in ('id','cursor','turn')};self._save('work_deliveries',d)
+            closeout = d.get('closeout')
+            if d.get('continuation'):
+                grant = self.continuations.get(d['continuation'])
+                closeout = {**(closeout or {}), **self.continuations.lane_status(grant)} or None
             return {k:d.get(k) for k in ('id','work','session','generation','instruction','sources','requestID','state','created','updated','deliveredAt','attempts','error')} | {
                 'ok':True,'reportOnly':True,'brainThread':d['thread'],'workerThread':d['workerThread'],
-                'continuation':d.get('continuation'), 'closeout':d.get('closeout'), 'brainTurn':turn,'delivered':delivered,'summarized':bool(delivered and d.get('summary')),'summary':d.get('summary')}
+                'continuation':d.get('continuation'), 'closeout':closeout, 'brainTurn':turn,'delivered':delivered,'summarized':bool(delivered and d.get('summary')),'summary':d.get('summary')}
 
     def request_work_report(self, data):
         required={'requestID','session','thread','generation','work','instruction','sources','confirmUserRequested'}
