@@ -156,11 +156,21 @@ class LocalCloseoutTests(unittest.TestCase):
         self.advance()
         self.assertEqual(self.b.continuations.pending_archives('brain-thread')[0]['error'], request['evidence'])
         self.assertEqual(len([t for t in self.b._rows('turns') if t['trigger']['kind'] == 'brain_archive']), 1)
-        ctx = self.open_archive_turn(g)
+        native = self.f.f.backend
+        native.turn = {'id': 'owner-resumes-archive', 'status': 'inProgress', 'items': [{
+            'type': 'userMessage', 'content': [{'type': 'text', 'text': '接續那筆既有歸檔。'}]}]}
+        ctx = self.b.action_context({'thread': 'brain-thread', 'work': g['work']})
+        self.assertEqual(ctx['pendingArchives'][0]['continuation'], g['id'])
         finish = dict(request, contextID=ctx['contextID'], turn=ctx['turn'], requestID='archive-readback',
                       state='completed', evidence='Synthetic task 11 and the existing card were read back as complete.')
+        native.turn['items'].append({'type': 'userMessage',
+            'content': [{'type': 'text', 'text': '先保留待辦。'}]})
+        with self.assertRaises(ValueError):
+            self.b.continuations.record_archive(finish)
+        native.turn['items'].pop()
         archived = self.b.continuations.record_archive(finish)
         self.assertEqual(archived['outcome']['recordedBy'], 'brain')
+        native.turn['status'] = 'completed'
         self.assertEqual(self.b.continuations.record_archive(finish), archived)
         self.assertEqual(self.b.continuations.pending_archives('brain-thread'), [])
         self.assertEqual(self.b.work_report_status(r['id'])['closeout']['archive'], archived)

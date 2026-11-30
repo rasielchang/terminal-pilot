@@ -5,6 +5,7 @@ Worker, dispatch and tool content remain evidence. Prior receipts remain
 readable without promotion or replay.
 """
 import copy
+import hashlib
 import math
 import threading
 from brain_observer import digest
@@ -299,22 +300,24 @@ class Continuations:
         with o.lock, o.db:
             g = self.get(data['continuation'])
             archive = g.get('brainArchive')
-            context = next((v for v in o._rows('action_contexts') if v['id'] == data['contextID']), {})
             if not archive or not o.backend or o.backend.data.get('thread') != data['thread'] or g['brainThread'] != data['thread']:
                 raise ValueError('歸檔須由原 Brain 處理。')
+            fingerprint, old = o._receipt(data)
+            if old:
+                return copy.deepcopy(archive)
+            context = next((v for v in o._rows('action_contexts') if v['id'] == data['contextID']), {})
             active = o.backend.current_turn()
             trigger = context.get('turn', {}).get('trigger', {})
             inputs = [item for item in active.get('items', []) if item.get('type') == 'userMessage']
             own_archive = (trigger.get('kind') == 'brain_archive' and trigger.get('continuation') == g['id']
                            and len(inputs) == 1 and not o._human_text(active))
-            direct = trigger.get('kind') == 'user' and bool(o._human_text(active))
+            human = o._human_text(active)
+            direct = (trigger.get('kind') == 'user' and bool(human)
+                      and hashlib.sha256(human.encode()).hexdigest() == context.get('humanFingerprint'))
             if (context.get('thread') != data['thread'] or context.get('turnID') != data['turn']
                     or active.get('id') != data['turn'] or active.get('status') != 'inProgress'
                     or not (own_archive or direct) or o._get('paused', False)):
                 raise ValueError('需要此待辦的原 Brain 歸檔回合或原 Brain 本人接續回合。')
-            fingerprint, old = o._receipt(data)
-            if old:
-                return copy.deepcopy(archive)
             if archive['state'] == 'completed':
                 return copy.deepcopy(archive)
             if archive['state'] != 'pending':
