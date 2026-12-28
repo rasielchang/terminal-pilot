@@ -7,14 +7,14 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from brain_today import TodayCards
+from brain_today import TAIPEI, TodayCards
 
 
 class TodayTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
-        self.now = datetime(2030, 5, 14, 12).astimezone().timestamp()
+        self.now = datetime(2030, 5, 14, 12, tzinfo=TAIPEI).timestamp()
         self.view = TodayCards(self.root, lambda: self.now)
         self.base = {'title': '示範工作', 'status': 'in_progress', 'result': '樣本已保存', 'next_action': '核對樣本',
                      'updated_at': self.now - 60, 'agenda': {'date': '2030-05-14', 'rank': 1, 'reason': '本人安排'},
@@ -46,7 +46,7 @@ class TodayTests(unittest.TestCase):
         data=self.snapshot()
         self.assertFalse(data['groups']['in_progress']);self.assertFalse(data['groups']['completed'])
         self.assertEqual(data['tracking']['other'][0]['note'], '尚未排入今天')
-        self.assertEqual(data['counts'], {'today':0, 'tracking':1, 'completed':0})
+        self.assertEqual(data['counts'], {'overdue':0,'today':0, 'tracking':1, 'completed':0})
     def test_legacy_unselected_and_actual_completion_date(self):
         self.write(agenda={});self.write('old', status='completed', updated_at=self.now, completed_on='2030-05-13')
         self.write('done', status='completed', agenda={}, completed_on='2030-05-14')
@@ -65,7 +65,7 @@ class TodayTests(unittest.TestCase):
         ids=[r['id'] for r in rows]
         self.assertEqual(len(ids),6);self.assertEqual(len(set(ids)),6)
         self.assertEqual(set(ids),set(self.view.read()[0]))
-        self.assertEqual(data['counts'],{'today':1,'tracking':4,'completed':1})
+        self.assertEqual(data['counts'],{'overdue':0,'today':2,'tracking':3,'completed':1})
         self.assertEqual(data['notScheduled'],3)
         self.assertEqual(len(data['deadlines']),1) # Reference only, not another card.
         self.assertEqual(data['tracking']['scheduled'][0]['waitingFor'],'窗口')
@@ -80,7 +80,7 @@ class TodayTests(unittest.TestCase):
         self.write('active_pause', status='paused', tracking='active', agenda={})
         self.write('completed_today', status='completed', completed_on='2030-05-14', tracking_owner='user')
         data=self.snapshot()
-        self.assertEqual(data['counts'],{'today':0,'tracking':1,'completed':1})
+        self.assertEqual(data['counts'],{'overdue':0,'today':0,'tracking':1,'completed':1})
         self.assertFalse(data['deadlines'])
         self.assertTrue(data['tracking']['scheduled'][0]['id'].endswith('/active_pause.json'))
 
@@ -106,7 +106,7 @@ class TodayTests(unittest.TestCase):
         row=self.snapshot()['tracking']['other'][0];self.assertEqual(row['waitingFor'],'')
         self.assertEqual(row['result'],'已回覆')
         self.write(agenda={}, status='completed', completed_on='2030-05-14')
-        data=self.snapshot();self.assertEqual(data['counts'],{'today':0,'tracking':0,'completed':1})
+        data=self.snapshot();self.assertEqual(data['counts'],{'overdue':0,'today':0,'tracking':0,'completed':1})
 
     def test_unknown_tracking_data_and_status_are_visible_not_inferred(self):
         self.write(agenda={}, status='waiting_external_but_unknown', result='已完成，停止追蹤', tracking=['unexpected'])
@@ -122,6 +122,73 @@ class TodayTests(unittest.TestCase):
     def test_due_date_remains_visible_without_auto_selection(self):
         self.write(agenda={}, due_on='2030-05-15', asana={'url':'https://app.asana.com/0/example/example','verified_on':'2030-05-14'})
         data=self.snapshot();self.assertEqual(len(data['deadlines']),1);self.assertFalse(data['groups']['in_progress'])
+
+    def test_overdue_projects_once_in_deadline_order_and_keeps_agenda_and_blocker(self):
+        canonical = self.write('no-agenda', agenda=None, status='pending', due_on='2030-05-12',
+                               asana={'due_on':'2030-05-19'})
+        self.write('agenda', due_at='2030-05-14T02:00:00Z',
+                   agenda={'date':'2030-05-14','rank':1,'priority':'optional'})
+        self.write('external', agenda={}, status='waiting_external', waiting_on='等待客戶放行',
+                   asana={'due_at':'2030-05-13T20:30:00-07:00','due_on':'2030-05-14'})
+        self.write('today-blocker', agenda={}, status='waiting_external', due_on='2030-05-14')
+        self.write('future', agenda={}, due_on='2030-05-15')
+        self.write('no-due', agenda={})
+        before = canonical.read_bytes()
+
+        data = self.snapshot()
+        rows = data['groups']['overdue']
+        self.assertEqual([Path(row['id']).stem for row in rows], ['no-agenda','agenda','external'])
+        self.assertFalse(rows[0]['scheduledToday'])
+        self.assertTrue(rows[1]['scheduledToday'])
+        self.assertEqual((rows[1]['priority'], rows[1]['activity']), ('optional','in_progress'))
+        self.assertEqual((rows[2]['activity'], rows[2]['waitingFor']), ('blocked','等待客戶放行'))
+        self.assertEqual(data['groups']['waiting'][0]['priority'], 'important')
+        self.assertEqual(data['counts'], {'overdue':3,'today':1,'tracking':2,'completed':0})
+        ids = [row['id'] for group in (*data['groups'].values(), *data['tracking'].values()) for row in group]
+        self.assertCountEqual(ids, self.view.read()[0].keys())
+        self.assertEqual({Path(row['id']).stem for row in data['deadlines']}, {'today-blocker','future'})
+        self.assertEqual(canonical.read_bytes(), before)
+
+    def test_taipei_midnight_and_timed_deadline_boundaries(self):
+        self.write('calendar', agenda={}, due_on='2030-05-13')
+        self.write('timed', agenda={}, due_at='2030-05-13T16:03:00Z', due_on='2030-05-13')
+        self.write('local-time', agenda={}, asana={'due_at':'2030-05-14T00:02:00'})
+        self.write('today', agenda={}, status='waiting_external',
+                   due_at='invalid', asana={'due_on':'2030-05-14'})
+        self.now = datetime.fromisoformat('2030-05-13T15:59:59+00:00').timestamp()
+        self.assertEqual(self.snapshot()['date'], '2030-05-13')
+        self.assertFalse(self.snapshot()['groups']['overdue'])
+        self.now += 1
+        self.assertEqual(self.snapshot()['date'], '2030-05-14')
+        self.assertEqual([Path(r['id']).stem for r in self.snapshot()['groups']['overdue']], ['calendar'])
+        self.now += 179
+        self.assertEqual([Path(r['id']).stem for r in self.snapshot()['groups']['overdue']], ['calendar','local-time'])
+        self.now += 1
+        data = self.snapshot()
+        self.assertEqual([Path(r['id']).stem for r in data['groups']['overdue']], ['calendar','local-time','timed'])
+        self.assertEqual(data['groups']['waiting'][0]['priority'], 'important')
+
+    def test_inactive_or_superseded_deadlines_do_not_resurface(self):
+        cases = {
+            'done': {'status':'completed','completed_on':'2030-05-14'},
+            'stopped': {'tracking':{'state':'stopped'}},
+            'owner': {'tracking_owner':'user'},
+            'reminder': {'remind_on':'2030-05-16'},
+            'deferred': {'status':'deferred'},
+            'future-agenda': {'agenda':{'date':'2030-05-16'}},
+            'resolved': {'status':'needs_user','waiting_on_user':{'status':'answered','action':'舊催辦'}},
+            'cleared': {'status':'needs_user','waiting_on_user':None},
+            'expired': {'status':'needs_user','waiting_on_user':{'action':'舊催辦','expires_at':self.now}},
+            'new-reply': {'work':'work-a','waiting_on_user':{'action':'舊催辦','source_at':self.now-60}},
+        }
+        for name, fields in cases.items():
+            self.write(name, **{'agenda':{}, 'due_on':'2030-05-13', **fields})
+        record = {'id':'work-a','coverage':'current','instruction':{'source':{'created':self.now}},'target':{}}
+        data = self.snapshot([record])
+        self.assertFalse(data['groups']['overdue'])
+        self.assertFalse(data['deadlines'])
+        self.assertEqual(data['counts'], {'overdue':0,'today':0,'tracking':7,'completed':1})
+        self.assertFalse(any(row['waitingFor'] for row in data['tracking']['other']))
     def test_exact_thread_not_same_project_or_reused_session(self):
         self.write();self.write('two', thread='thread-b', session='session-b')
         targets=[r['target']['session'] for r in self.snapshot()['groups']['in_progress']]
@@ -201,8 +268,8 @@ class TodayHTTPTests(unittest.TestCase):
         self.app.brain=UnifiedBrain(self.home/'store',self.app.state,self.app.thread,self.app.send,
             backend=self.backend,timeline=self.backend.timeline,memory_root=self.home/'cards')
         self.path=self.home/'cards/projects/demo/work-items/example.json';self.path.parent.mkdir(parents=True)
-        self.path.write_text(json.dumps({'title':'隔離工作','status':'in_progress','updated_at':datetime.now().astimezone().timestamp(),
-            'agenda':{'date':datetime.now().astimezone().date().isoformat()},'result':'本機資料'}))
+        self.path.write_text(json.dumps({'title':'隔離工作','status':'in_progress','updated_at':datetime.now(TAIPEI).timestamp(),
+            'agenda':{'date':datetime.now(TAIPEI).date().isoformat()},'result':'本機資料'}))
     def tearDown(self):
         from test_web import WebTests
         WebTests.tearDown(self)
@@ -213,7 +280,7 @@ class TodayHTTPTests(unittest.TestCase):
         self.assertEqual(self.request('/api/brain/today',auth=False)[0],401)
         code,head,body=self.request('/api/brain/today');self.assertEqual(code,200);self.assertIn('no-store',head)
         self.assertEqual(json.loads(body)['groups']['in_progress'][0]['result'],'本機資料')
-        card=json.loads(self.path.read_text());card.update(status='completed',completed_at=datetime.now().astimezone().isoformat());self.path.write_text(json.dumps(card))
+        card=json.loads(self.path.read_text());card.update(status='completed',completed_at=datetime.now(TAIPEI).isoformat());self.path.write_text(json.dumps(card))
         code,_,body=self.request('/api/brain');data=json.loads(body)
         self.assertEqual(code,200);self.assertEqual(len(data['today']['groups']['completed']),1)
         self.assertFalse(data['today']['groups']['in_progress']);self.assertFalse(self.backend.sources)
@@ -224,9 +291,9 @@ class TodayHTTPTests(unittest.TestCase):
         card=json.loads(self.path.read_text());card.pop('agenda');card['status']='recurring'
         self.path.write_text(json.dumps(card))
         code,_,body=self.request('/api/brain/today');data=json.loads(body)
-        self.assertEqual(code,200);self.assertEqual(data['counts'],{'today':0,'tracking':1,'completed':0})
+        self.assertEqual(code,200);self.assertEqual(data['counts'],{'overdue':0,'today':0,'tracking':1,'completed':0})
         self.assertEqual(data['tracking']['recurring'][0]['id'],'projects/demo/work-items/example.json')
         card['tracking']='excluded_until_user_reopens';self.path.write_text(json.dumps(card))
         _,_,body=self.request('/api/brain');data=json.loads(body)['today']
-        self.assertEqual(data['counts'],{'today':0,'tracking':0,'completed':0})
+        self.assertEqual(data['counts'],{'overdue':0,'today':0,'tracking':0,'completed':0})
         self.assertFalse(self.backend.sources)
